@@ -1,0 +1,23 @@
+{
+  "name": "rummage-phoenix",
+  "version": "1.2.0",
+  "private": true,
+  "type": "module",
+  "description": "Search, Sort, and Paginate framework for Phoenix/Ecto collections migrated to Node.js",
+  "scripts": {
+    "dev": "tsx watch server.ts",
+    "build": "tsc",
+    "start": "node dist/server.js",
+    "lint": "tsc --noEmit",
+    "test": "tsx --test test/*.test.ts"
+  },
+  "dependencies": {
+    "@types/ejs": "^3.1.5",
+    "@types/express": "^5.0.6",
+    "@types/node": "^26.6.12",
+    "ejs": "^7.0.2",
+    "express": "^5.3.0",
+    "tsx": "^4.23.16",
+    "typescript": "^7.1.2"
+  }
+}

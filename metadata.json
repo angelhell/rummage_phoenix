@@ -1,0 +1,4 @@
+{
+  "name": "Rummage.Phoenix",
+  "description": "Full-support Search, Sort, and Paginate framework for Product and Category collections with Bootstrap view helpers, migrated from Elixir/Phoenix to Node.js."
+}
