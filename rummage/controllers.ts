@@ -8,6 +8,13 @@ export interface SearchFieldInput {
   assoc?: string | string[];
 }
 
+export interface SearchRule {
+  field: string;
+  search_type: string;
+  search_term: string;
+  assoc: string[];
+}
+
 export interface SearchParams {
   [field: string]: {
     search_term?: string;
@@ -35,6 +42,8 @@ export interface PaginateParams {
 
 export interface FormattedRummageParams {
   search: SearchParams;
+  rules: SearchRule[];
+  logic: 'and' | 'or';
   sort: SortParams;
   paginate: PaginateParams;
 }
@@ -43,9 +52,30 @@ export interface RummageRequest extends Request {
   rummageParams?: FormattedRummageParams;
 }
 
-const ALLOWED_SEARCH_FIELDS = new Set(['id', 'name', 'price', 'category_name', 'category_id', 'field']);
+const ALLOWED_SEARCH_FIELDS = new Set([
+  'id',
+  'sku',
+  'name',
+  'price',
+  'stock',
+  'status',
+  'category_name',
+  'category_id',
+  'field',
+]);
 const ALLOWED_SEARCH_TYPES = new Set(['ilike', 'like', 'eq', 'gt', 'gteq', 'lt', 'lteq']);
-const ALLOWED_SORT_FIELDS = new Set(['id', 'name', 'price', 'category_name', 'category_id', 'inserted_at', 'updated_at']);
+const ALLOWED_SORT_FIELDS = new Set([
+  'id',
+  'sku',
+  'name',
+  'price',
+  'stock',
+  'status',
+  'category_name',
+  'category_id',
+  'inserted_at',
+  'updated_at',
+]);
 const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 function safeJsonParse(raw: string): unknown {
@@ -73,6 +103,52 @@ export function normalizeAssoc(assoc: unknown): string[] {
       .filter((s) => s.length > 0 && !UNSAFE_KEYS.has(s));
   }
   return [];
+}
+
+export function normalizeSearchRules(rawRules: unknown): SearchRule[] {
+  if (!rawRules) return [];
+  const items: unknown[] = Array.isArray(rawRules)
+    ? rawRules
+    : typeof rawRules === 'object'
+      ? Object.entries(rawRules as Record<string, unknown>)
+          .sort(([a], [b]) => Number(a) - Number(b))
+          .map(([, val]) => val)
+      : typeof rawRules === 'string'
+        ? (() => {
+            const parsed = safeJsonParse(rawRules);
+            return Array.isArray(parsed) ? parsed : [];
+          })()
+        : [];
+
+  const result: SearchRule[] = [];
+  for (const raw of items) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+    const obj = raw as Record<string, unknown>;
+    const field = typeof obj.field === 'string' ? obj.field.trim() : '';
+    if (!field || UNSAFE_KEYS.has(field) || !ALLOWED_SEARCH_FIELDS.has(field)) continue;
+
+    const searchType =
+      typeof obj.search_type === 'string' && ALLOWED_SEARCH_TYPES.has(obj.search_type)
+        ? obj.search_type
+        : 'ilike';
+
+    const searchTerm = obj.search_term !== undefined && obj.search_term !== null
+      ? String(obj.search_term)
+      : '';
+
+    const assoc = field === 'category_name'
+      ? ['category']
+      : normalizeAssoc(obj.assoc);
+
+    result.push({
+      field,
+      search_type: searchType,
+      search_term: searchTerm,
+      assoc,
+    });
+  }
+
+  return result;
 }
 
 export function normalizeSortCriterion(raw: unknown): SortCriterion | null {
@@ -213,6 +289,8 @@ export function formatRummageParams(
 ): FormattedRummageParams {
   const result: FormattedRummageParams = {
     search: {},
+    rules: [],
+    logic: 'and',
     sort: {},
     paginate: {},
   };
@@ -223,6 +301,8 @@ export function formatRummageParams(
 
   if (hooks.includes('search')) {
     result.search = SearchController.rummage(rawRummage);
+    result.rules = normalizeSearchRules(rawRummage.rules);
+    result.logic = rawRummage.logic === 'or' ? 'or' : 'and';
   }
   if (hooks.includes('sort')) {
     result.sort = SortController.rummage(rawRummage);

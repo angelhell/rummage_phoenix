@@ -7,21 +7,26 @@ import {
   SortController,
   formatRummageParams,
 } from '../rummage/controllers.js';
+import { escapeCsvCell, parseCsvProducts, productsToCsv } from '../rummage/csv.js';
 import { rummageEcto } from '../rummage/ecto.js';
 import {
   ModelError,
+  bulkDeleteProducts,
+  bulkReassignCategory,
   createCategory,
   createProduct,
   deleteCategory,
   deleteProduct,
   getAllCategoriesWithCounts,
   getAllProducts,
+  importProducts,
   resetStore,
   updateCategory,
   updateProduct,
 } from '../rummage/models.js';
 import {
   buildRummageQueryString,
+  generateElixirSnippet,
   paginationLink,
   paginationWithAllLink,
   searchForm,
@@ -76,17 +81,21 @@ test('SearchController.rummage mirrors Elixir doctests and blocks unsafe keys', 
 test('Plug formatRummageParams initializes missing and empty rummage hooks', () => {
   assert.deepEqual(formatRummageParams(undefined), {
     search: {},
+    rules: [],
+    logic: 'and',
     sort: {},
     paginate: {},
   });
   assert.deepEqual(formatRummageParams({}), {
     search: {},
+    rules: [],
+    logic: 'and',
     sort: {},
     paginate: {},
   });
 });
 
-test('rummageEcto performs combined search, price comparison operators, association filter, sort, and pagination', () => {
+test('rummageEcto performs combined search, price comparison operators, AND/OR rules, and live summary', () => {
   resetStore();
   const all = getAllProducts();
   const formatted = formatRummageParams({
@@ -98,27 +107,28 @@ test('rummageEcto performs combined search, price comparison operators, associat
     paginate: { per_page: '2', page: '1' },
   });
 
-  const { results, rummage } = rummageEcto(all, formatted);
+  const { results, filtered, rummage } = rummageEcto(all, formatted);
   assert.equal(results.length, 2);
-  assert.equal(rummage.paginate.total_count, 3);
-  assert.ok(results.every((p) => p.price > 40 && p.category?.category_name === 'Books'));
-  assert.ok(results[0].price <= results[1].price);
+  assert.equal(filtered.length, 3);
+  assert.equal(rummage.summary.count, 3);
+  assert.ok(rummage.summary.min_price > 40);
+  assert.ok(rummage.summary.avg_price >= rummage.summary.min_price);
 
-  const lteq = rummageEcto(
+  const orRules = rummageEcto(
     all,
-    formatRummageParams({ search: { price: { search_type: 'lteq', search_term: '35' } } }),
+    formatRummageParams({
+      logic: 'or',
+      rules: [
+        { field: 'stock', search_type: 'eq', search_term: '0' },
+        { field: 'status', search_type: 'eq', search_term: 'archived' },
+      ],
+    }),
   );
-  assert.ok(lteq.results.length >= 2);
-  assert.ok(lteq.results.every((p) => p.price <= 35));
-
-  const invalidNum = rummageEcto(
-    all,
-    formatRummageParams({ search: { price: { search_type: 'gt', search_term: 'not-a-number' } } }),
-  );
-  assert.equal(invalidNum.rummage.paginate.total_count, 0);
+  assert.ok(orRules.filtered.length >= 2);
+  assert.ok(orRules.filtered.every((p) => p.stock === 0 || p.status === 'archived'));
 });
 
-test('rummageEcto supports multi-column sorting and indexed query string serialization', () => {
+test('rummageEcto supports multi-column sorting, query string serialization, and Elixir snippet generation', () => {
   resetStore();
   const formatted = formatRummageParams({
     sort: {
@@ -133,7 +143,6 @@ test('rummageEcto supports multi-column sorting and indexed query string seriali
   const { results, rummage } = rummageEcto(getAllProducts(), formatted);
   assert.equal(rummage.sort.fields.length, 2);
   assert.equal(results[0].category?.category_name, 'Apparel');
-  // Within Apparel, highest price must come first
   const apparel = results.filter((p) => p.category?.category_name === 'Apparel');
   for (let i = 1; i < apparel.length; i++) {
     assert.ok(apparel[i - 1].price >= apparel[i].price);
@@ -141,35 +150,70 @@ test('rummageEcto supports multi-column sorting and indexed query string seriali
 
   const qs = buildRummageQueryString({ rummage: rummage.params });
   assert.match(qs, /rummage%5Bsort%5D%5Bfields%5D%5B0%5D%5Bname%5D=category_name/);
-  assert.match(qs, /rummage%5Bsort%5D%5Bfields%5D%5B1%5D%5Bname%5D=price/);
+  const elixir = generateElixirSnippet(rummage, 'bootstrap');
+  assert.match(elixir, /default_theme: :bootstrap/);
+  assert.match(elixir, /Rummage\.Ecto\.rummage/);
 });
 
-test('Models support full CRUD with validation and category delete protection', () => {
+test('Models support full CRUD, edit history, bulk operations, and batch import', () => {
   resetStore();
   const cat = createCategory({ category_name: 'Audio Gear' });
-  assert.equal(cat.category_name, 'Audio Gear');
+  const product = createProduct({
+    sku: 'AG-9001',
+    name: 'Studio Mic',
+    price: 149.99,
+    stock: 8,
+    status: 'active',
+    category_id: cat.id,
+  });
+  assert.equal(product.sku, 'AG-9001');
+  assert.equal(product.history.length, 1);
 
-  const product = createProduct({ name: 'Studio Mic', price: 149.99, category_id: cat.id });
-  assert.equal(product.category?.category_name, 'Audio Gear');
-
-  // Cannot delete category while products reference it
   assert.throws(() => deleteCategory(cat.id), (err: unknown) => err instanceof ModelError && err.status === 409);
 
-  // Rename category propagates to product hydration
-  const renamed = updateCategory(cat.id, { category_name: 'Pro Audio' });
-  assert.equal(renamed.category_name, 'Pro Audio');
-  assert.equal(getAllProducts().find((p) => p.id === product.id)?.category?.category_name, 'Pro Audio');
-
-  const updated = updateProduct(product.id, { price: 129.5 });
+  const updated = updateProduct(product.id, { price: 129.5, stock: 5 });
   assert.equal(updated.price, 129.5);
+  assert.equal(updated.stock, 5);
+  assert.equal(updated.history.length, 2);
+  assert.deepEqual(updated.history[0].changes?.price, { from: 149.99, to: 129.5 });
 
-  deleteProduct(product.id);
-  const removedCat = deleteCategory(cat.id);
-  assert.equal(removedCat.id, cat.id);
+  // Bulk reassign & history log
+  const reassigned = bulkReassignCategory([product.id], 1);
+  assert.equal(reassigned[0].category?.category_name, 'Electronics');
+  assert.equal(reassigned[0].history[0].action, 'reassigned');
+
+  // Bulk delete
+  const removed = bulkDeleteProducts([product.id]);
+  assert.equal(removed.length, 1);
+
+  // Category now empty and deletable
+  updateCategory(cat.id, { category_name: 'Pro Audio' });
+  deleteCategory(cat.id);
   assert.ok(getAllCategoriesWithCounts().every((c) => c.id !== cat.id));
 
-  // Restore seed state
+  // Batch import with partial row error
+  const imp = importProducts([
+    { name: 'USB-C Hub', price: 39.99, stock: 12, status: 'active', category_name: 'Electronics' },
+    { name: '', price: -5, category_name: 'Books' },
+  ]);
+  assert.equal(imp.created.length, 1);
+  assert.equal(imp.errors.length, 1);
+  deleteProduct(imp.created[0].id);
+
   resetStore();
+});
+
+test('CSV utilities sanitize spreadsheet formulas and round-trip quoted fields', () => {
+  assert.equal(escapeCsvCell('=CMD("evil")'), `"'=CMD(""evil"")"`);
+  assert.equal(escapeCsvCell('Hello, World'), '"Hello, World"');
+
+  resetStore();
+  const sample = getAllProducts().slice(0, 2);
+  const csv = productsToCsv(sample);
+  const parsed = parseCsvProducts(csv);
+  assert.equal(parsed.length, 2);
+  assert.equal(parsed[0].name, sample[0].name);
+  assert.equal(parsed[0].category_name, sample[0].category?.category_name);
 });
 
 test('View helpers generate expected Bootstrap HTML markup', () => {

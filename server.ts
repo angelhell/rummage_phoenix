@@ -2,9 +2,12 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { rummagePlug, type RummageRequest } from './rummage/controllers.js';
+import { parseCsvProducts, productsToCsv } from './rummage/csv.js';
 import { rummageEcto } from './rummage/ecto.js';
 import {
   ModelError,
+  bulkDeleteProducts,
+  bulkReassignCategory,
   createCategory,
   createProduct,
   deleteCategory,
@@ -12,13 +15,16 @@ import {
   getAllCategoriesWithCounts,
   getAllProducts,
   getProductById,
+  importProducts,
   resetStore,
   updateCategory,
   updateProduct,
+  type ProductInput,
 } from './rummage/models.js';
 import {
   buildIndexUrl,
   buildRummageQueryString,
+  generateElixirSnippet,
   paginationLink,
   paginationWithAllLink,
   searchForm,
@@ -32,12 +38,12 @@ const PORT = Number(process.env.PORT || 3000);
 const HOST = '0.0.0.0';
 
 // Express 5 defaults query parser to 'simple'; 'extended' parses nested bracket params
-// like rummage[search][name][search_term] and rummage[sort][fields][0][name]
+// like rummage[search][name][search_term], rummage[rules][0][field], and rummage[sort][fields][0][name]
 app.set('query parser', 'extended');
 app.set('view engine', 'ejs');
 app.set('views', path.join(process.cwd(), 'views'));
 
-app.use(express.json({ limit: '100kb' }));
+app.use(express.json({ limit: '512kb' }));
 app.use(express.urlencoded({ extended: true }));
 app.use(express.static(path.join(process.cwd(), 'public')));
 
@@ -58,6 +64,17 @@ function parseNumericId(raw: string): number {
   return id;
 }
 
+function parseIdArray(raw: unknown): number[] {
+  if (!Array.isArray(raw)) {
+    throw new ModelError('Expected an array of product IDs.', 400);
+  }
+  const ids = raw.map((item) => Number(item)).filter((n) => Number.isInteger(n) && n > 0);
+  if (ids.length === 0) {
+    throw new ModelError('Please select at least one product.', 400);
+  }
+  return ids;
+}
+
 function handleApiError(err: unknown, res: Response): void {
   if (err instanceof ModelError) {
     res.status(err.status).json({
@@ -75,18 +92,21 @@ function renderProductsIndex(req: RummageRequest, res: Response): void {
   const { results, rummage } = rummageEcto(getAllProducts(), rummageParams);
   const categories = getAllCategoriesWithCounts();
   const queryString = buildRummageQueryString({ rummage: rummage.params });
+  const elixirSnippet = generateElixirSnippet(rummage, 'modern');
 
   res.render('products/index', {
     products: results,
     categories,
     rummage,
     queryString,
+    elixirSnippet,
     basePath: '/products',
     initialStateJson: serializeForScript({
       products: results,
       categories,
       rummage,
       queryString,
+      elixirSnippet,
     }),
     helpers: {
       buildIndexUrl,
@@ -104,15 +124,112 @@ app.get('/products', rummagePlug(), renderProductsIndex);
 // Read & Rummage API
 app.get('/api/products', rummagePlug(), (req: RummageRequest, res: Response) => {
   const rummageParams = req.rummageParams!;
+  const themeAdapter = typeof req.query.adapter === 'string' ? req.query.adapter : 'modern';
   const { results, rummage } = rummageEcto(getAllProducts(), rummageParams);
   const queryString = buildRummageQueryString({ rummage: rummage.params });
+  const elixirSnippet = generateElixirSnippet(rummage, themeAdapter);
+
   res.json({
     data: results,
     rummage,
+    summary: rummage.summary,
     queryString,
     apiUrl: queryString ? `/api/products?${queryString}` : '/api/products',
     pageUrl: queryString ? `/products?${queryString}` : '/products',
+    elixirSnippet,
   });
+});
+
+// Export filtered & sorted results (ignores pagination)
+app.get('/api/products/export', rummagePlug(), (req: RummageRequest, res: Response) => {
+  const format = req.query.format === 'csv' ? 'csv' : 'json';
+  const { filtered, rummage } = rummageEcto(getAllProducts(), req.rummageParams!);
+
+  if (format === 'csv') {
+    const csv = productsToCsv(filtered);
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="rummage-products.csv"');
+    res.send(csv);
+    return;
+  }
+
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Content-Disposition', 'attachment; filename="rummage-products.json"');
+  res.send(
+    JSON.stringify(
+      {
+        exported_at: new Date().toISOString(),
+        count: filtered.length,
+        rummage: rummage.params,
+        data: filtered,
+      },
+      null,
+      2,
+    ),
+  );
+});
+
+// Batch import (JSON array or CSV string)
+app.post('/api/products/import', (req: Request, res: Response) => {
+  try {
+    let items: ProductInput[] = [];
+    if (Array.isArray(req.body?.items)) {
+      items = req.body.items as ProductInput[];
+    } else if (req.body?.format === 'csv' && typeof req.body?.content === 'string') {
+      items = parseCsvProducts(req.body.content);
+    } else if (req.body?.format === 'json' && typeof req.body?.content === 'string') {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(req.body.content);
+      } catch {
+        throw new ModelError('Invalid JSON format. Expected an array of products.', 400);
+      }
+      if (Array.isArray(parsed)) {
+        items = parsed as ProductInput[];
+      } else if (parsed && typeof parsed === 'object' && Array.isArray((parsed as { data?: unknown }).data)) {
+        items = (parsed as { data: ProductInput[] }).data;
+      } else {
+        throw new ModelError('JSON must be an array of product objects or an object with a "data" array.', 400);
+      }
+    } else {
+      throw new ModelError('Provide CSV or JSON content to import.', 400);
+    }
+
+    const result = importProducts(items);
+    res.status(result.created.length > 0 ? 201 : 400).json({
+      created_count: result.created.length,
+      error_count: result.errors.length,
+      created: result.created,
+      errors: result.errors,
+    });
+  } catch (err) {
+    handleApiError(err, res);
+  }
+});
+
+// Bulk actions
+app.post('/api/products/bulk-delete', (req: Request, res: Response) => {
+  try {
+    const ids = parseIdArray(req.body?.ids);
+    const removed = bulkDeleteProducts(ids);
+    res.json({ deleted_count: removed.length, data: removed });
+  } catch (err) {
+    handleApiError(err, res);
+  }
+});
+
+app.post('/api/products/bulk-reassign', (req: Request, res: Response) => {
+  try {
+    const ids = parseIdArray(req.body?.ids);
+    const categoryId = Number(req.body?.category_id);
+    if (!Number.isInteger(categoryId) || categoryId <= 0) {
+      throw new ModelError('Please select a valid target category.', 400, 'category_id');
+    }
+    const updated = bulkReassignCategory(ids, categoryId);
+    res.json({ updated_count: updated.length, data: updated });
+  } catch (err) {
+    handleApiError(err, res);
+  }
 });
 
 app.get('/api/products/:id', (req: Request, res: Response) => {
@@ -132,8 +249,11 @@ app.get('/api/products/:id', (req: Request, res: Response) => {
 app.post('/api/products', (req: Request, res: Response) => {
   try {
     const created = createProduct({
+      sku: req.body?.sku,
       name: req.body?.name,
       price: req.body?.price,
+      stock: req.body?.stock,
+      status: req.body?.status,
       category_id: req.body?.category_id,
     });
     res.status(201).json({ data: created });
@@ -142,19 +262,25 @@ app.post('/api/products', (req: Request, res: Response) => {
   }
 });
 
-app.put('/api/products/:id', (req: Request, res: Response) => {
+function handleUpdateProduct(req: Request, res: Response): void {
   try {
     const id = parseNumericId(String(req.params.id));
     const updated = updateProduct(id, {
+      sku: req.body?.sku,
       name: req.body?.name,
       price: req.body?.price,
+      stock: req.body?.stock,
+      status: req.body?.status,
       category_id: req.body?.category_id,
     });
     res.json({ data: updated });
   } catch (err) {
     handleApiError(err, res);
   }
-});
+}
+
+app.put('/api/products/:id', handleUpdateProduct);
+app.patch('/api/products/:id', handleUpdateProduct);
 
 app.delete('/api/products/:id', (req: Request, res: Response) => {
   try {

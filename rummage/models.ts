@@ -1,3 +1,18 @@
+export type ProductStatus = 'active' | 'draft' | 'archived';
+
+export interface ProductChangeDiff {
+  from: unknown;
+  to: unknown;
+}
+
+export interface ProductHistoryEntry {
+  id: string;
+  timestamp: string;
+  action: 'created' | 'updated' | 'reassigned' | 'imported';
+  summary: string;
+  changes?: Record<string, ProductChangeDiff>;
+}
+
 export interface Category {
   id: number;
   category_name: string;
@@ -11,18 +26,26 @@ export interface CategoryWithCount extends Category {
 
 export interface Product {
   id: number;
+  sku: string;
   name: string;
   price: number;
+  stock: number;
+  status: ProductStatus;
   category_id: number;
   category?: Category;
   inserted_at: string;
   updated_at: string;
+  history: ProductHistoryEntry[];
 }
 
 export interface ProductInput {
+  sku?: unknown;
   name?: unknown;
   price?: unknown;
+  stock?: unknown;
+  status?: unknown;
   category_id?: unknown;
+  category_name?: unknown;
 }
 
 export interface CategoryInput {
@@ -41,6 +64,7 @@ export class ModelError extends Error {
   }
 }
 
+const VALID_STATUSES = new Set<ProductStatus>(['active', 'draft', 'archived']);
 const INITIAL_TIMESTAMP = '2026-01-15T10:00:00.000Z';
 
 const SEED_CATEGORIES: Category[] = [
@@ -51,25 +75,27 @@ const SEED_CATEGORIES: Category[] = [
   { id: 5, category_name: 'Sports & Outdoors', inserted_at: INITIAL_TIMESTAMP, updated_at: INITIAL_TIMESTAMP },
 ];
 
-const SEED_PRODUCTS: Omit<Product, 'category'>[] = [
-  { id: 1, name: 'Wireless Noise-Canceling Headphones', price: 199.99, category_id: 1, inserted_at: INITIAL_TIMESTAMP, updated_at: INITIAL_TIMESTAMP },
-  { id: 2, name: 'Mechanical Keyboard', price: 129.50, category_id: 1, inserted_at: INITIAL_TIMESTAMP, updated_at: INITIAL_TIMESTAMP },
-  { id: 3, name: '4K USB-C Monitor', price: 389.00, category_id: 1, inserted_at: INITIAL_TIMESTAMP, updated_at: INITIAL_TIMESTAMP },
-  { id: 4, name: 'Programming Elixir 1.6', price: 42.00, category_id: 2, inserted_at: INITIAL_TIMESTAMP, updated_at: INITIAL_TIMESTAMP },
-  { id: 5, name: 'Designing Data-Intensive Applications', price: 49.95, category_id: 2, inserted_at: INITIAL_TIMESTAMP, updated_at: INITIAL_TIMESTAMP },
-  { id: 6, name: 'Metaprogramming Elixir', price: 34.00, category_id: 2, inserted_at: INITIAL_TIMESTAMP, updated_at: INITIAL_TIMESTAMP },
-  { id: 7, name: 'Pour-Over Coffee Kettle', price: 64.99, category_id: 3, inserted_at: INITIAL_TIMESTAMP, updated_at: INITIAL_TIMESTAMP },
-  { id: 8, name: 'Cast Iron Skillet', price: 44.50, category_id: 3, inserted_at: INITIAL_TIMESTAMP, updated_at: INITIAL_TIMESTAMP },
-  { id: 9, name: 'Espresso Grinder', price: 175.00, category_id: 3, inserted_at: INITIAL_TIMESTAMP, updated_at: INITIAL_TIMESTAMP },
-  { id: 10, name: 'Merino Wool Crewneck', price: 88.00, category_id: 4, inserted_at: INITIAL_TIMESTAMP, updated_at: INITIAL_TIMESTAMP },
-  { id: 11, name: 'Waterproof Rain Shell', price: 145.00, category_id: 4, inserted_at: INITIAL_TIMESTAMP, updated_at: INITIAL_TIMESTAMP },
-  { id: 12, name: 'Canvas Everyday Tote', price: 38.00, category_id: 4, inserted_at: INITIAL_TIMESTAMP, updated_at: INITIAL_TIMESTAMP },
-  { id: 13, name: 'Carbon Trekking Poles', price: 79.99, category_id: 5, inserted_at: INITIAL_TIMESTAMP, updated_at: INITIAL_TIMESTAMP },
-  { id: 14, name: 'Insulated Trail Flask', price: 29.95, category_id: 5, inserted_at: INITIAL_TIMESTAMP, updated_at: INITIAL_TIMESTAMP },
-  { id: 15, name: 'Ultralight Camping Lantern', price: 36.50, category_id: 5, inserted_at: INITIAL_TIMESTAMP, updated_at: INITIAL_TIMESTAMP },
-  { id: 16, name: 'Portable SSD 1TB', price: 109.99, category_id: 1, inserted_at: INITIAL_TIMESTAMP, updated_at: INITIAL_TIMESTAMP },
-  { id: 17, name: 'Phoenix in Action', price: 44.99, category_id: 2, inserted_at: INITIAL_TIMESTAMP, updated_at: INITIAL_TIMESTAMP },
-  { id: 18, name: 'Chef Santoku Knife', price: 92.00, category_id: 3, inserted_at: INITIAL_TIMESTAMP, updated_at: INITIAL_TIMESTAMP },
+type SeedProduct = Omit<Product, 'category' | 'history'>;
+
+const SEED_PRODUCTS: SeedProduct[] = [
+  { id: 1, sku: 'EL-1001', name: 'Wireless Noise-Canceling Headphones', price: 199.99, stock: 24, status: 'active', category_id: 1, inserted_at: INITIAL_TIMESTAMP, updated_at: INITIAL_TIMESTAMP },
+  { id: 2, sku: 'EL-1002', name: 'Mechanical Keyboard', price: 129.50, stock: 16, status: 'active', category_id: 1, inserted_at: INITIAL_TIMESTAMP, updated_at: INITIAL_TIMESTAMP },
+  { id: 3, sku: 'EL-1003', name: '4K USB-C Monitor', price: 389.00, stock: 5, status: 'active', category_id: 1, inserted_at: INITIAL_TIMESTAMP, updated_at: INITIAL_TIMESTAMP },
+  { id: 4, sku: 'BK-2001', name: 'Programming Elixir 1.6', price: 42.00, stock: 38, status: 'active', category_id: 2, inserted_at: INITIAL_TIMESTAMP, updated_at: INITIAL_TIMESTAMP },
+  { id: 5, sku: 'BK-2002', name: 'Designing Data-Intensive Applications', price: 49.95, stock: 19, status: 'active', category_id: 2, inserted_at: INITIAL_TIMESTAMP, updated_at: INITIAL_TIMESTAMP },
+  { id: 6, sku: 'BK-2003', name: 'Metaprogramming Elixir', price: 34.00, stock: 12, status: 'active', category_id: 2, inserted_at: INITIAL_TIMESTAMP, updated_at: INITIAL_TIMESTAMP },
+  { id: 7, sku: 'HK-3001', name: 'Pour-Over Coffee Kettle', price: 64.99, stock: 21, status: 'active', category_id: 3, inserted_at: INITIAL_TIMESTAMP, updated_at: INITIAL_TIMESTAMP },
+  { id: 8, sku: 'HK-3002', name: 'Cast Iron Skillet', price: 44.50, stock: 9, status: 'active', category_id: 3, inserted_at: INITIAL_TIMESTAMP, updated_at: INITIAL_TIMESTAMP },
+  { id: 9, sku: 'HK-3003', name: 'Espresso Grinder', price: 175.00, stock: 0, status: 'draft', category_id: 3, inserted_at: INITIAL_TIMESTAMP, updated_at: INITIAL_TIMESTAMP },
+  { id: 10, sku: 'AP-4001', name: 'Merino Wool Crewneck', price: 88.00, stock: 31, status: 'active', category_id: 4, inserted_at: INITIAL_TIMESTAMP, updated_at: INITIAL_TIMESTAMP },
+  { id: 11, sku: 'AP-4002', name: 'Waterproof Rain Shell', price: 145.00, stock: 7, status: 'active', category_id: 4, inserted_at: INITIAL_TIMESTAMP, updated_at: INITIAL_TIMESTAMP },
+  { id: 12, sku: 'AP-4003', name: 'Canvas Everyday Tote', price: 38.00, stock: 45, status: 'archived', category_id: 4, inserted_at: INITIAL_TIMESTAMP, updated_at: INITIAL_TIMESTAMP },
+  { id: 13, sku: 'SO-5001', name: 'Carbon Trekking Poles', price: 79.99, stock: 14, status: 'active', category_id: 5, inserted_at: INITIAL_TIMESTAMP, updated_at: INITIAL_TIMESTAMP },
+  { id: 14, sku: 'SO-5002', name: 'Insulated Trail Flask', price: 29.95, stock: 52, status: 'active', category_id: 5, inserted_at: INITIAL_TIMESTAMP, updated_at: INITIAL_TIMESTAMP },
+  { id: 15, sku: 'SO-5003', name: 'Ultralight Camping Lantern', price: 36.50, stock: 3, status: 'active', category_id: 5, inserted_at: INITIAL_TIMESTAMP, updated_at: INITIAL_TIMESTAMP },
+  { id: 16, sku: 'EL-1004', name: 'Portable SSD 1TB', price: 109.99, stock: 28, status: 'active', category_id: 1, inserted_at: INITIAL_TIMESTAMP, updated_at: INITIAL_TIMESTAMP },
+  { id: 17, sku: 'BK-2004', name: 'Phoenix in Action', price: 44.99, stock: 11, status: 'draft', category_id: 2, inserted_at: INITIAL_TIMESTAMP, updated_at: INITIAL_TIMESTAMP },
+  { id: 18, sku: 'HK-3004', name: 'Chef Santoku Knife', price: 92.00, stock: 18, status: 'active', category_id: 3, inserted_at: INITIAL_TIMESTAMP, updated_at: INITIAL_TIMESTAMP },
 ];
 
 export let categories: Category[] = [];
@@ -77,20 +103,49 @@ export let products: Product[] = [];
 
 let nextCategoryId = 1;
 let nextProductId = 1;
+let historySeq = 1;
 let categoryMap = new Map<number, Category>();
 
-function hydrateProduct(raw: Omit<Product, 'category'>): Product {
+function makeHistoryEntry(
+  action: ProductHistoryEntry['action'],
+  summary: string,
+  changes?: Record<string, ProductChangeDiff>,
+  timestamp = new Date().toISOString(),
+): ProductHistoryEntry {
+  return {
+    id: `h-${historySeq++}`,
+    timestamp,
+    action,
+    summary,
+    ...(changes && Object.keys(changes).length > 0 ? { changes } : {}),
+  };
+}
+
+function hydrateProduct(raw: Product): Product {
   const category = categoryMap.get(raw.category_id);
   return {
     ...raw,
     category: category ? { ...category } : undefined,
+    history: raw.history.map((h) => ({
+      ...h,
+      ...(h.changes ? { changes: { ...h.changes } } : {}),
+    })),
   };
 }
 
 export function resetStore(): void {
+  historySeq = 1;
   categories = SEED_CATEGORIES.map((c) => ({ ...c }));
   categoryMap = new Map(categories.map((c) => [c.id, c]));
-  products = SEED_PRODUCTS.map((p) => hydrateProduct(p));
+  products = SEED_PRODUCTS.map((p) => {
+    const product: Product = {
+      ...p,
+      history: [
+        makeHistoryEntry('created', `Seeded ${p.name} ($${p.price.toFixed(2)})`, undefined, INITIAL_TIMESTAMP),
+      ],
+    };
+    return hydrateProduct(product);
+  });
   nextCategoryId = Math.max(...categories.map((c) => c.id), 0) + 1;
   nextProductId = Math.max(...products.map((p) => p.id), 0) + 1;
 }
@@ -165,12 +220,21 @@ export function updateCategory(id: number, input: CategoryInput): Category {
   if (!existing) {
     throw new ModelError('Category not found.', 404);
   }
+  const previousName = existing.category_name;
   const categoryName = validateCategoryName(input.category_name, id);
+  const now = new Date().toISOString();
   existing.category_name = categoryName;
-  existing.updated_at = new Date().toISOString();
-  // Re-hydrate product snapshots referencing this category
+  existing.updated_at = now;
+
   for (let i = 0; i < products.length; i++) {
     if (products[i].category_id === id) {
+      if (previousName !== categoryName) {
+        products[i].history.unshift(
+          makeHistoryEntry('updated', 'Category renamed', {
+            category: { from: previousName, to: categoryName },
+          }, now),
+        );
+      }
       products[i] = hydrateProduct(products[i]);
     }
   }
@@ -194,7 +258,41 @@ export function deleteCategory(id: number): Category {
   return { ...removed };
 }
 
-function validateProductInput(input: ProductInput): { name: string; price: number; category_id: number } {
+function generateSku(categoryId: number, id: number): string {
+  const cat = categoryMap.get(categoryId);
+  const prefix = cat
+    ? cat.category_name
+        .replace(/[^a-zA-Z]/g, '')
+        .slice(0, 2)
+        .toUpperCase() || 'PR'
+    : 'PR';
+  return `${prefix}-${1000 + id}`;
+}
+
+function resolveCategoryId(input: ProductInput): number {
+  if (input.category_id !== undefined && input.category_id !== null && input.category_id !== '') {
+    const parsedCategoryId =
+      typeof input.category_id === 'number' ? input.category_id : Number(input.category_id);
+    if (!Number.isInteger(parsedCategoryId) || !categoryMap.has(parsedCategoryId)) {
+      throw new ModelError('Please select a valid category.', 400, 'category_id');
+    }
+    return parsedCategoryId;
+  }
+
+  if (typeof input.category_name === 'string' && input.category_name.trim()) {
+    const needle = input.category_name.trim().toLowerCase();
+    const matched = categories.find((c) => c.category_name.toLowerCase() === needle);
+    if (matched) return matched.id;
+    throw new ModelError(`Category "${input.category_name.trim()}" does not exist.`, 400, 'category_id');
+  }
+
+  throw new ModelError('Please select a valid category.', 400, 'category_id');
+}
+
+function validateProductInput(
+  input: ProductInput,
+  fallbackId?: number,
+): { sku: string; name: string; price: number; stock: number; status: ProductStatus; category_id: number } {
   if (typeof input.name !== 'string') {
     throw new ModelError('Product name is required.', 400, 'name');
   }
@@ -221,27 +319,68 @@ function validateProductInput(input: ProductInput): { name: string; price: numbe
   }
   const price = Math.round(parsedPrice * 100) / 100;
 
-  const parsedCategoryId =
-    typeof input.category_id === 'number' ? input.category_id : Number(input.category_id);
-  if (!Number.isInteger(parsedCategoryId) || !categoryMap.has(parsedCategoryId)) {
-    throw new ModelError('Please select a valid category.', 400, 'category_id');
+  const category_id = resolveCategoryId(input);
+
+  let sku = '';
+  if (input.sku !== undefined && input.sku !== null && String(input.sku).trim() !== '') {
+    sku = String(input.sku).trim().toUpperCase();
+    if (sku.length > 32) {
+      throw new ModelError('SKU must be 32 characters or fewer.', 400, 'sku');
+    }
+    if (!/^[A-Z0-9][A-Z0-9._-]*$/.test(sku)) {
+      throw new ModelError('SKU can only contain letters, numbers, dashes, dots, or underscores.', 400, 'sku');
+    }
+  } else {
+    sku = generateSku(category_id, fallbackId ?? nextProductId);
   }
 
-  return { name, price, category_id: parsedCategoryId };
+  let stock = 0;
+  if (input.stock !== undefined && input.stock !== null && input.stock !== '') {
+    const parsedStock = typeof input.stock === 'number' ? input.stock : Number(input.stock);
+    if (!Number.isFinite(parsedStock) || !Number.isInteger(parsedStock) || parsedStock < 0 || parsedStock > 1_000_000) {
+      throw new ModelError('Stock must be a whole number between 0 and 1,000,000.', 400, 'stock');
+    }
+    stock = parsedStock;
+  }
+
+  let status: ProductStatus = 'active';
+  if (input.status !== undefined && input.status !== null && String(input.status).trim() !== '') {
+    const candidate = String(input.status).trim().toLowerCase() as ProductStatus;
+    if (!VALID_STATUSES.has(candidate)) {
+      throw new ModelError('Status must be active, draft, or archived.', 400, 'status');
+    }
+    status = candidate;
+  }
+
+  return { sku, name, price, stock, status, category_id };
 }
 
-export function createProduct(input: ProductInput): Product {
-  const { name, price, category_id } = validateProductInput(input);
+export function createProduct(input: ProductInput, action: 'created' | 'imported' = 'created'): Product {
+  const validated = validateProductInput(input, nextProductId);
   const now = new Date().toISOString();
-  const created: Product = hydrateProduct({
-    id: nextProductId++,
-    name,
-    price,
-    category_id,
+  const id = nextProductId++;
+  const sku = input.sku !== undefined && String(input.sku).trim() !== ''
+    ? validated.sku
+    : generateSku(validated.category_id, id);
+
+  const created: Product = {
+    id,
+    ...validated,
+    sku,
     inserted_at: now,
     updated_at: now,
-  });
-  products.push(created);
+    history: [
+      makeHistoryEntry(
+        action,
+        action === 'imported'
+          ? `Imported ${validated.name} ($${validated.price.toFixed(2)})`
+          : `Created ${validated.name} ($${validated.price.toFixed(2)})`,
+        undefined,
+        now,
+      ),
+    ],
+  };
+  products.push(hydrateProduct(created));
   return hydrateProduct(created);
 }
 
@@ -251,15 +390,51 @@ export function updateProduct(id: number, input: ProductInput): Product {
     throw new ModelError('Product not found.', 404);
   }
   const current = products[index];
-  const merged = validateProductInput({
-    name: input.name !== undefined ? input.name : current.name,
-    price: input.price !== undefined ? input.price : current.price,
-    category_id: input.category_id !== undefined ? input.category_id : current.category_id,
-  });
+  const merged = validateProductInput(
+    {
+      sku: input.sku !== undefined ? input.sku : current.sku,
+      name: input.name !== undefined ? input.name : current.name,
+      price: input.price !== undefined ? input.price : current.price,
+      stock: input.stock !== undefined ? input.stock : current.stock,
+      status: input.status !== undefined ? input.status : current.status,
+      category_id: input.category_id !== undefined ? input.category_id : current.category_id,
+    },
+    current.id,
+  );
+
+  const changes: Record<string, ProductChangeDiff> = {};
+  if (current.sku !== merged.sku) changes.sku = { from: current.sku, to: merged.sku };
+  if (current.name !== merged.name) changes.name = { from: current.name, to: merged.name };
+  if (current.price !== merged.price) changes.price = { from: current.price, to: merged.price };
+  if (current.stock !== merged.stock) changes.stock = { from: current.stock, to: merged.stock };
+  if (current.status !== merged.status) changes.status = { from: current.status, to: merged.status };
+  if (current.category_id !== merged.category_id) {
+    changes.category = {
+      from: categoryMap.get(current.category_id)?.category_name ?? String(current.category_id),
+      to: categoryMap.get(merged.category_id)?.category_name ?? String(merged.category_id),
+    };
+  }
+
+  const now = new Date().toISOString();
+  const changedKeys = Object.keys(changes);
+  const history =
+    changedKeys.length > 0
+      ? [
+          makeHistoryEntry(
+            'updated',
+            `Updated ${changedKeys.join(', ')}`,
+            changes,
+            now,
+          ),
+          ...current.history,
+        ].slice(0, 40)
+      : current.history;
+
   const updated = hydrateProduct({
     ...current,
     ...merged,
-    updated_at: new Date().toISOString(),
+    updated_at: now,
+    history,
   });
   products[index] = updated;
   return hydrateProduct(updated);
@@ -272,4 +447,89 @@ export function deleteProduct(id: number): Product {
   }
   const [removed] = products.splice(index, 1);
   return hydrateProduct(removed);
+}
+
+export function bulkDeleteProducts(ids: number[]): Product[] {
+  const idSet = new Set(ids.filter((id) => Number.isInteger(id) && id > 0));
+  if (idSet.size === 0) {
+    throw new ModelError('Please select at least one valid product.', 400);
+  }
+  const removed: Product[] = [];
+  products = products.filter((p) => {
+    if (idSet.has(p.id)) {
+      removed.push(hydrateProduct(p));
+      return false;
+    }
+    return true;
+  });
+  return removed;
+}
+
+export function bulkReassignCategory(ids: number[], categoryId: number): Product[] {
+  const idSet = new Set(ids.filter((id) => Number.isInteger(id) && id > 0));
+  if (idSet.size === 0) {
+    throw new ModelError('Please select at least one valid product.', 400);
+  }
+  const targetCategory = categoryMap.get(categoryId);
+  if (!targetCategory) {
+    throw new ModelError('Target category not found.', 404, 'category_id');
+  }
+
+  const now = new Date().toISOString();
+  const updatedList: Product[] = [];
+  for (let i = 0; i < products.length; i++) {
+    const p = products[i];
+    if (!idSet.has(p.id)) continue;
+    if (p.category_id === categoryId) {
+      updatedList.push(hydrateProduct(p));
+      continue;
+    }
+    const prevCatName = categoryMap.get(p.category_id)?.category_name ?? String(p.category_id);
+    const updated: Product = {
+      ...p,
+      category_id: categoryId,
+      updated_at: now,
+      history: [
+        makeHistoryEntry(
+          'reassigned',
+          `Reassigned to ${targetCategory.category_name}`,
+          { category: { from: prevCatName, to: targetCategory.category_name } },
+          now,
+        ),
+        ...p.history,
+      ].slice(0, 40),
+    };
+    products[i] = hydrateProduct(updated);
+    updatedList.push(hydrateProduct(products[i]));
+  }
+  return updatedList;
+}
+
+export function importProducts(items: ProductInput[]): {
+  created: Product[];
+  errors: Array<{ row: number; error: string }>;
+} {
+  if (!Array.isArray(items) || items.length === 0) {
+    throw new ModelError('No products found to import.', 400);
+  }
+  if (items.length > 500) {
+    throw new ModelError('Maximum 500 rows per import.', 400);
+  }
+
+  const created: Product[] = [];
+  const errors: Array<{ row: number; error: string }> = [];
+
+  items.forEach((raw, idx) => {
+    try {
+      const item = createProduct(raw, 'imported');
+      created.push(item);
+    } catch (err) {
+      errors.push({
+        row: idx + 1,
+        error: err instanceof Error ? err.message : 'Invalid product row.',
+      });
+    }
+  });
+
+  return { created, errors };
 }

@@ -1,12 +1,12 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-adapter="modern">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Rummage.Phoenix</title>
-  <meta name="description" content="Full-support Search, Sort, and Paginate framework for Product and Category collections with CRUD management and query inspector.">
+  <meta name="description" content="Full-support Search, Sort, and Paginate framework for Product and Category collections with bulk actions, saved views, import/export, and query inspector.">
   <meta property="og:title" content="Rummage.Phoenix">
-  <meta property="og:description" content="Full-support Search, Sort, and Paginate framework for Product and Category collections with CRUD management and query inspector.">
+  <meta property="og:description" content="Full-support Search, Sort, and Paginate framework for Product and Category collections with bulk actions, saved views, import/export, and query inspector.">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
@@ -17,6 +17,10 @@
         var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
         if (saved === 'dark' || (!saved && prefersDark)) {
           document.documentElement.classList.add('dark');
+        }
+        var adapter = localStorage.getItem('rummage-adapter');
+        if (adapter === 'bootstrap' || adapter === 'compact' || adapter === 'modern') {
+          document.documentElement.setAttribute('data-adapter', adapter);
         }
       } catch (e) {}
     })();
@@ -50,16 +54,23 @@
       </div>
 
       <div class="toolbar">
-        <button type="button" class="btn btn-secondary btn-sm" id="multiSortToggleBtn" aria-pressed="false" title="Click multiple headers to stack sorts (or hold Shift while clicking)">
+        <select id="themeAdapterSelect" class="adapter-select" aria-label="Theme adapter preview" title="Switch table theme adapter">
+          <option value="modern">Modern adapter</option>
+          <option value="bootstrap">Bootstrap adapter</option>
+          <option value="compact">Compact adapter</option>
+        </select>
+        <button type="button" class="btn btn-secondary btn-sm" id="multiSortToggleBtn" aria-pressed="false" title="Stack multiple sort columns">
           Multi-sort
         </button>
+        <button type="button" class="btn btn-secondary btn-sm" id="importBtn">Import</button>
+        <button type="button" class="btn btn-secondary btn-sm" id="exportCsvBtn">Export CSV</button>
+        <button type="button" class="btn btn-secondary btn-sm" id="exportJsonBtn">Export JSON</button>
         <button type="button" class="btn btn-secondary btn-sm" id="inspectorToggleBtn" aria-expanded="false" aria-controls="inspectorPanel">
-          Query Inspector
+          Inspector
         </button>
-        <button type="button" class="btn btn-secondary btn-sm" id="resetDemoBtn">
-          Reset Demo
-        </button>
-        <button type="button" class="btn btn-secondary btn-sm btn-icon" id="themeToggleBtn" aria-label="Toggle dark mode" title="Toggle light / dark theme">
+        <button type="button" class="btn btn-secondary btn-sm" id="resetDemoBtn">Reset Demo</button>
+        <button type="button" class="btn btn-secondary btn-sm btn-icon" id="shortcutsBtn" aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)">?</button>
+        <button type="button" class="btn btn-secondary btn-sm btn-icon" id="themeToggleBtn" aria-label="Toggle dark mode" title="Toggle light / dark theme (D)">
           <svg id="themeIconMoon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
           </svg>
@@ -78,9 +89,41 @@
       </div>
     </div>
 
+    <!-- Live Filtered Summary Strip -->
+    <section class="summary-strip" aria-label="Filtered catalog summary">
+      <div class="summary-item">
+        <span class="summary-label">Filtered items</span>
+        <span class="summary-value" id="summaryCount"><%= rummage.summary.count %></span>
+      </div>
+      <div class="summary-item">
+        <span class="summary-label">Average price</span>
+        <span class="summary-value" id="summaryAvgPrice">$<%= rummage.summary.avg_price.toFixed(2) %></span>
+      </div>
+      <div class="summary-item">
+        <span class="summary-label">Price range</span>
+        <span class="summary-value" id="summaryRange">$<%= rummage.summary.min_price.toFixed(2) %> – $<%= rummage.summary.max_price.toFixed(2) %></span>
+      </div>
+      <div class="summary-item">
+        <span class="summary-label">Total stock</span>
+        <span class="summary-value" id="summaryStock"><%= rummage.summary.total_stock %></span>
+      </div>
+      <div class="summary-item">
+        <span class="summary-label">Active listings</span>
+        <span class="summary-value" id="summaryActive"><%= rummage.summary.active_count %></span>
+      </div>
+    </section>
+
     <div id="errorBanner" class="banner-error hidden" role="alert">
       <span id="errorBannerText"></span>
       <button type="button" class="btn btn-sm btn-ghost" id="errorDismissBtn">Dismiss</button>
+    </div>
+
+    <!-- Saved Views Bar -->
+    <div class="saved-views-bar">
+      <div class="saved-views-list" id="savedViewsList">
+        <span class="chips-label">Saved views:</span>
+      </div>
+      <button type="button" class="btn btn-secondary btn-sm" id="saveViewBtn">Save current view</button>
     </div>
 
     <!-- Collapsible Rummage Query & API Inspector -->
@@ -92,6 +135,7 @@
           <button type="button" class="btn btn-secondary btn-sm" data-preset="books-price">Books by price</button>
           <button type="button" class="btn btn-secondary btn-sm" data-preset="over-100">Over $100</button>
           <button type="button" class="btn btn-secondary btn-sm" data-preset="multi-sort">Category + Price</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-preset="low-stock">Low stock OR draft</button>
         </div>
       </div>
       <div class="inspector-body">
@@ -116,15 +160,16 @@
             <div class="segmented" role="tablist" aria-label="Inspector payload view">
               <button type="button" role="tab" aria-selected="true" class="is-active" data-inspector-tab="params">Params JSON</button>
               <button type="button" role="tab" aria-selected="false" data-inspector-tab="response">API Response</button>
+              <button type="button" role="tab" aria-selected="false" data-inspector-tab="elixir">Elixir / Phoenix</button>
             </div>
-            <button type="button" class="btn btn-secondary btn-sm" id="copyJsonBtn">Copy JSON</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="copyJsonBtn">Copy Snippet</button>
           </div>
           <pre class="code-box code-json" id="inspectorJson"></pre>
         </div>
       </div>
     </section>
 
-    <!-- Search & Filter Bar -->
+    <!-- Search, Filter & Dynamic Rules Builder -->
     <section class="panel filter-bar" aria-label="Search and filter products">
       <form id="filterForm" action="/products" method="get" novalidate>
         <div class="filter-grid">
@@ -135,7 +180,7 @@
               id="searchName"
               class="input"
               name="rummage[search][name][search_term]"
-              placeholder="Search as you type (e.g. Elixir, Monitor)"
+              placeholder="Press / to search (e.g. Elixir)"
               value="<%= rummage.search.name ? (rummage.search.name.search_term || '') : '' %>"
               autocomplete="off"
             >
@@ -175,14 +220,52 @@
             </select>
           </div>
 
+          <div class="field">
+            <label class="field-label" for="searchStatus">Status</label>
+            <% const currentStatus = rummage.search.status ? (rummage.search.status.search_term || '') : ''; %>
+            <select id="searchStatus" class="select">
+              <option value="">All statuses</option>
+              <option value="active" <%= currentStatus === 'active' ? 'selected' : '' %>>Active</option>
+              <option value="draft" <%= currentStatus === 'draft' ? 'selected' : '' %>>Draft</option>
+              <option value="archived" <%= currentStatus === 'archived' ? 'selected' : '' %>>Archived</option>
+            </select>
+          </div>
+
           <div class="filter-actions">
+            <button type="button" class="btn btn-secondary" id="toggleRulesBtn" aria-expanded="false">Rules</button>
             <button type="button" class="btn btn-secondary" id="clearFiltersBtn">Reset</button>
           </div>
+        </div>
+
+        <!-- Dynamic Multi-Rule Filter Builder -->
+        <div id="rulesBuilder" class="rules-builder hidden">
+          <div class="rules-header">
+            <div class="rules-logic-wrap">
+              <span class="inspector-label">Custom rules:</span>
+              <div class="segmented" role="group" aria-label="Rule combinator logic">
+                <button type="button" data-logic="and" class="is-active">Match ALL (AND)</button>
+                <button type="button" data-logic="or">Match ANY (OR)</button>
+              </div>
+            </div>
+            <button type="button" class="btn btn-secondary btn-sm" id="addRuleBtn">Add rule</button>
+          </div>
+          <div class="rules-list" id="rulesList"></div>
         </div>
 
         <div id="activeChipsRow" class="chips-row hidden" aria-label="Active filters and sorts"></div>
       </form>
     </section>
+
+    <!-- Bulk Action Bar -->
+    <div id="bulkBar" class="bulk-bar hidden" role="region" aria-label="Bulk actions">
+      <span class="bulk-info" id="bulkInfo">0 selected</span>
+      <div class="bulk-actions">
+        <select id="bulkCategorySelect" class="select bulk-select" aria-label="Reassign selected products to category"></select>
+        <button type="button" class="btn btn-secondary btn-sm" id="bulkReassignBtn">Move category</button>
+        <button type="button" class="btn btn-danger btn-sm" id="bulkDeleteBtn">Delete selected</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="bulkClearBtn">Clear</button>
+      </div>
+    </div>
 
     <!-- Data Table Panel -->
     <section class="panel table-panel" id="tablePanel" aria-label="Products table">
@@ -190,16 +273,24 @@
         <span class="table-hint" id="tableSummary">
           Showing <strong class="tabular-nums"><%= products.length %></strong> of <strong class="tabular-nums"><%= rummage.paginate.total_count %></strong> products
         </span>
-        <span class="table-hint">Hold <span class="mono">Shift</span> + click headers (or toggle Multi-sort) to sort by multiple columns.</span>
+        <span class="table-hint">Double-click a Name or Price to quick-edit inline &middot; <span class="mono">Shift</span> + click headers to multi-sort.</span>
       </div>
 
       <div class="table-wrap">
         <table class="data-table">
           <thead>
             <tr>
+              <th class="col-check">
+                <input type="checkbox" class="row-check" id="selectAllCheckbox" aria-label="Select all visible products">
+              </th>
               <th class="col-id">
                 <button type="button" class="sort-btn" data-sort-field="id">
                   ID <span class="sort-indicator" data-sort-indicator="id">&varr;</span>
+                </button>
+              </th>
+              <th class="col-sku">
+                <button type="button" class="sort-btn" data-sort-field="sku">
+                  SKU <span class="sort-indicator" data-sort-indicator="sku">&varr;</span>
                 </button>
               </th>
               <th>
@@ -212,6 +303,16 @@
                   Price <span class="sort-indicator" data-sort-indicator="price">&varr;</span>
                 </button>
               </th>
+              <th class="col-stock">
+                <button type="button" class="sort-btn" data-sort-field="stock">
+                  Stock <span class="sort-indicator" data-sort-indicator="stock">&varr;</span>
+                </button>
+              </th>
+              <th class="col-status">
+                <button type="button" class="sort-btn" data-sort-field="status">
+                  Status <span class="sort-indicator" data-sort-indicator="status">&varr;</span>
+                </button>
+              </th>
               <th class="col-category">
                 <button type="button" class="sort-btn" data-sort-field="category_name" data-sort-assoc="category" data-sort-ci="true">
                   Category <span class="sort-indicator" data-sort-indicator="category_name">&varr;</span>
@@ -221,31 +322,19 @@
             </tr>
           </thead>
           <tbody id="productsTbody">
-            <% if (products.length === 0) { %>
-              <tr>
-                <td colspan="5" class="empty-cell">
-                  <div class="empty-state">
-                    <h3 class="empty-title">No products match your filters</h3>
-                    <p class="empty-desc">Try loosening your search terms or clear active filters to browse all products.</p>
-                  </div>
-                </td>
+            <% products.forEach((product) => { %>
+              <tr data-product-id="<%= product.id %>">
+                <td class="col-check"><input type="checkbox" class="row-check" aria-label="Select <%= product.name %>"></td>
+                <td class="col-id mono">#<%= product.id %></td>
+                <td class="col-sku mono"><%= product.sku %></td>
+                <td class="product-name"><%= product.name %></td>
+                <td class="col-price mono">$<%= product.price.toFixed(2) %></td>
+                <td class="col-stock mono"><%= product.stock %></td>
+                <td class="col-status"><span class="status-label status-<%= product.status %>"><%= product.status %></span></td>
+                <td class="col-category category-text"><%= product.category ? product.category.category_name : '—' %></td>
+                <td class="col-actions"></td>
               </tr>
-            <% } else { %>
-              <% products.forEach((product) => { %>
-                <tr data-product-id="<%= product.id %>">
-                  <td class="col-id mono">#<%= product.id %></td>
-                  <td class="product-name"><%= product.name %></td>
-                  <td class="col-price mono">$<%= product.price.toFixed(2) %></td>
-                  <td class="col-category category-text"><%= product.category ? product.category.category_name : '—' %></td>
-                  <td class="col-actions">
-                    <div class="row-actions">
-                      <button type="button" class="btn btn-ghost btn-sm" data-action="edit" data-id="<%= product.id %>">Edit</button>
-                      <button type="button" class="btn btn-danger-ghost btn-sm" data-action="delete" data-id="<%= product.id %>">Delete</button>
-                    </div>
-                  </td>
-                </tr>
-              <% }) %>
-            <% } %>
+            <% }) %>
           </tbody>
         </table>
       </div>
@@ -266,12 +355,35 @@
     </section>
   </main>
 
+  <!-- Slide-over Product Detail Drawer with Edit History -->
+  <div id="drawerBackdrop" class="drawer-backdrop hidden"></div>
+  <aside id="detailDrawer" class="drawer hidden" role="dialog" aria-modal="true" aria-labelledby="drawerTitle">
+    <div class="drawer-header">
+      <div>
+        <h2 class="drawer-title" id="drawerTitle">Product Details</h2>
+        <p class="drawer-subtitle mono" id="drawerSubtitle"></p>
+      </div>
+      <button type="button" class="btn btn-ghost btn-sm" id="closeDrawerBtn">Close</button>
+    </div>
+    <div class="drawer-body">
+      <div class="detail-grid" id="drawerSpecs"></div>
+      <div>
+        <h3 class="inspector-title" style="margin-bottom: 12px;">Edit History</h3>
+        <div class="history-list" id="drawerHistory"></div>
+      </div>
+    </div>
+    <div class="drawer-footer">
+      <button type="button" class="btn btn-secondary" id="drawerCloseFooterBtn">Close</button>
+      <button type="button" class="btn btn-primary" id="drawerEditBtn">Edit Product</button>
+    </div>
+  </aside>
+
   <!-- Add / Edit Product Modal -->
-  <dialog id="productModal" class="modal" aria-labelledby="productModalTitle">
+  <dialog id="productModal" class="modal modal-wide" aria-labelledby="productModalTitle">
     <form id="productForm" novalidate>
       <div class="modal-header">
         <h2 class="modal-title" id="productModalTitle">Add Product</h2>
-        <button type="button" class="btn btn-ghost btn-sm" data-close-modal="productModal" aria-label="Close">Close</button>
+        <button type="button" class="btn btn-ghost btn-sm" data-close-modal="productModal">Close</button>
       </div>
       <div class="modal-body">
         <input type="hidden" id="productIdInput">
@@ -280,15 +392,38 @@
           <input type="text" id="productNameInput" class="input" maxlength="120" required placeholder="e.g. Ergonomic Laptop Stand">
           <span class="field-error" id="productNameError"></span>
         </div>
-        <div class="field">
-          <label class="field-label" for="productPriceInput">Price (USD)</label>
-          <input type="number" id="productPriceInput" class="input mono" step="0.01" min="0" max="1000000" required placeholder="0.00">
-          <span class="field-error" id="productPriceError"></span>
+        <div class="modal-grid-2">
+          <div class="field">
+            <label class="field-label" for="productSkuInput">SKU (optional)</label>
+            <input type="text" id="productSkuInput" class="input mono" maxlength="32" placeholder="Auto-generated if blank">
+            <span class="field-error" id="productSkuError"></span>
+          </div>
+          <div class="field">
+            <label class="field-label" for="productCategoryInput">Category</label>
+            <select id="productCategoryInput" class="select" required></select>
+            <span class="field-error" id="productCategoryError"></span>
+          </div>
+        </div>
+        <div class="modal-grid-2">
+          <div class="field">
+            <label class="field-label" for="productPriceInput">Price (USD)</label>
+            <input type="number" id="productPriceInput" class="input mono" step="0.01" min="0" max="1000000" required placeholder="0.00">
+            <span class="field-error" id="productPriceError"></span>
+          </div>
+          <div class="field">
+            <label class="field-label" for="productStockInput">Stock quantity</label>
+            <input type="number" id="productStockInput" class="input mono" step="1" min="0" max="1000000" placeholder="0">
+            <span class="field-error" id="productStockError"></span>
+          </div>
         </div>
         <div class="field">
-          <label class="field-label" for="productCategoryInput">Category</label>
-          <select id="productCategoryInput" class="select" required></select>
-          <span class="field-error" id="productCategoryError"></span>
+          <label class="field-label" for="productStatusInput">Status</label>
+          <select id="productStatusInput" class="select">
+            <option value="active">Active</option>
+            <option value="draft">Draft</option>
+            <option value="archived">Archived</option>
+          </select>
+          <span class="field-error" id="productStatusError"></span>
         </div>
       </div>
       <div class="modal-footer">
@@ -298,20 +433,18 @@
     </form>
   </dialog>
 
-  <!-- Delete Confirmation Modal -->
+  <!-- Delete Confirmation Modal (Single or Bulk) -->
   <dialog id="deleteModal" class="modal" aria-labelledby="deleteModalTitle">
     <div class="modal-header">
       <h2 class="modal-title" id="deleteModalTitle">Delete Product</h2>
-      <button type="button" class="btn btn-ghost btn-sm" data-close-modal="deleteModal" aria-label="Close">Close</button>
+      <button type="button" class="btn btn-ghost btn-sm" data-close-modal="deleteModal">Close</button>
     </div>
     <div class="modal-body">
-      <p style="margin: 0; color: var(--text-secondary);">
-        Are you sure you want to delete <strong id="deleteProductName" style="color: var(--text);"></strong>? This updates the in-memory catalog immediately.
-      </p>
+      <p id="deleteModalMessage" style="margin: 0; color: var(--text-secondary);"></p>
     </div>
     <div class="modal-footer">
       <button type="button" class="btn btn-secondary" data-close-modal="deleteModal">Cancel</button>
-      <button type="button" class="btn btn-danger" id="confirmDeleteBtn">Delete Product</button>
+      <button type="button" class="btn btn-danger" id="confirmDeleteBtn">Delete</button>
     </div>
   </dialog>
 
@@ -319,7 +452,7 @@
   <dialog id="categoriesModal" class="modal modal-wide" aria-labelledby="categoriesModalTitle">
     <div class="modal-header">
       <h2 class="modal-title" id="categoriesModalTitle">Manage Categories</h2>
-      <button type="button" class="btn btn-ghost btn-sm" data-close-modal="categoriesModal" aria-label="Close">Close</button>
+      <button type="button" class="btn btn-ghost btn-sm" data-close-modal="categoriesModal">Close</button>
     </div>
     <div class="modal-body">
       <form id="createCategoryForm" class="cat-create-row" novalidate>
@@ -331,6 +464,77 @@
     </div>
     <div class="modal-footer">
       <button type="button" class="btn btn-secondary" data-close-modal="categoriesModal">Done</button>
+    </div>
+  </dialog>
+
+  <!-- Save View Modal -->
+  <dialog id="saveViewModal" class="modal" aria-labelledby="saveViewModalTitle">
+    <form id="saveViewForm" novalidate>
+      <div class="modal-header">
+        <h2 class="modal-title" id="saveViewModalTitle">Save Current View</h2>
+        <button type="button" class="btn btn-ghost btn-sm" data-close-modal="saveViewModal">Close</button>
+      </div>
+      <div class="modal-body">
+        <div class="field">
+          <label class="field-label" for="savedViewNameInput">View name</label>
+          <input type="text" id="savedViewNameInput" class="input" maxlength="40" required placeholder="e.g. High-Value Electronics">
+          <span class="field-error" id="savedViewError"></span>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" data-close-modal="saveViewModal">Cancel</button>
+        <button type="submit" class="btn btn-primary">Save View</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Import CSV / JSON Modal -->
+  <dialog id="importModal" class="modal modal-wide" aria-labelledby="importModalTitle">
+    <form id="importForm" novalidate>
+      <div class="modal-header">
+        <h2 class="modal-title" id="importModalTitle">Import Products</h2>
+        <button type="button" class="btn btn-ghost btn-sm" data-close-modal="importModal">Close</button>
+      </div>
+      <div class="modal-body">
+        <div class="inspector-row-header">
+          <div class="segmented" role="group" aria-label="Import format">
+            <button type="button" data-import-format="csv" class="is-active">CSV</button>
+            <button type="button" data-import-format="json">JSON</button>
+          </div>
+          <input type="file" id="importFileInput" accept=".csv,.json,text/csv,application/json" style="font-size: 12.5px;">
+        </div>
+        <div class="field">
+          <label class="field-label" for="importContentInput">Paste data or choose a file above</label>
+          <textarea id="importContentInput" class="textarea" rows="8" placeholder="name,price,stock,status,category_name&#10;USB-C Hub,49.99,15,active,Electronics"></textarea>
+        </div>
+        <div id="importResultBox" class="import-summary hidden"></div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" data-close-modal="importModal">Cancel</button>
+        <button type="submit" class="btn btn-primary" id="importSubmitBtn">Import Products</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Keyboard Shortcuts Modal -->
+  <dialog id="shortcutsModal" class="modal" aria-labelledby="shortcutsModalTitle">
+    <div class="modal-header">
+      <h2 class="modal-title" id="shortcutsModalTitle">Keyboard Shortcuts</h2>
+      <button type="button" class="btn btn-ghost btn-sm" data-close-modal="shortcutsModal">Close</button>
+    </div>
+    <div class="modal-body">
+      <div class="shortcuts-list">
+        <div class="shortcut-row"><span>Focus product search</span><kbd>/</kbd></div>
+        <div class="shortcut-row"><span>Add new product</span><kbd>n</kbd></div>
+        <div class="shortcut-row"><span>Toggle advanced filter rules</span><kbd>f</kbd></div>
+        <div class="shortcut-row"><span>Toggle Query Inspector</span><kbd>i</kbd></div>
+        <div class="shortcut-row"><span>Toggle light / dark theme</span><kbd>d</kbd></div>
+        <div class="shortcut-row"><span>Open shortcuts help</span><kbd>?</kbd></div>
+        <div class="shortcut-row"><span>Close drawer / cancel inline edit</span><kbd>Esc</kbd></div>
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button type="button" class="btn btn-secondary" data-close-modal="shortcutsModal">Close</button>
     </div>
   </dialog>
 

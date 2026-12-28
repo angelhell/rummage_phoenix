@@ -3,6 +3,7 @@ import {
   extractSortCriteria,
   type FormattedRummageParams,
   type SearchParams,
+  type SearchRule,
   type SortParams,
 } from './controllers.js';
 
@@ -28,15 +29,28 @@ export interface RummageSortState {
   fields: NormalizedSortField[];
 }
 
+export interface RummageSummary {
+  count: number;
+  avg_price: number;
+  min_price: number;
+  max_price: number;
+  total_stock: number;
+  active_count: number;
+}
+
 export interface RummageState {
   params: FormattedRummageParams;
   search: SearchParams;
+  rules: SearchRule[];
+  logic: 'and' | 'or';
   sort: RummageSortState;
   paginate: RummagePaginateState;
+  summary: RummageSummary;
 }
 
 export interface RummageResult<T> {
   results: T[];
+  filtered: T[];
   rummage: RummageState;
 }
 
@@ -108,24 +122,42 @@ function matchesSearch(value: unknown, searchTerm: string, searchType: string): 
   }
 }
 
-export function applySearch<T>(items: T[], searchParams: SearchParams): T[] {
-  const entries = Object.entries(searchParams);
-  if (entries.length === 0) {
+export function applySearch<T>(
+  items: T[],
+  searchParams: SearchParams,
+  rules: SearchRule[] = [],
+  logic: 'and' | 'or' = 'and',
+): T[] {
+  const fieldEntries = Object.entries(searchParams).filter(
+    ([, criteria]) => criteria.search_term !== undefined && String(criteria.search_term).trim() !== '',
+  );
+  const activeRules = rules.filter(
+    (rule) => rule.search_term !== undefined && String(rule.search_term).trim() !== '',
+  );
+
+  if (fieldEntries.length === 0 && activeRules.length === 0) {
     return items;
   }
 
-  return items.filter((item) =>
-    entries.every(([field, criteria]) => {
-      const term = criteria.search_term;
-      if (term === undefined || term === null || String(term).trim() === '') {
-        return true;
-      }
+  return items.filter((item) => {
+    const fieldMatches = fieldEntries.every(([field, criteria]) => {
       const searchType = criteria.search_type || 'like';
       const assoc = Array.isArray(criteria.assoc) ? criteria.assoc : [];
       const value = getNestedValue(item, assoc, field);
-      return matchesSearch(value, String(term).trim(), searchType);
-    }),
-  );
+      return matchesSearch(value, String(criteria.search_term).trim(), searchType);
+    });
+
+    if (!fieldMatches) return false;
+
+    if (activeRules.length === 0) return true;
+
+    const evalRule = (rule: SearchRule): boolean => {
+      const value = getNestedValue(item, rule.assoc, rule.field);
+      return matchesSearch(value, String(rule.search_term).trim(), rule.search_type);
+    };
+
+    return logic === 'or' ? activeRules.some(evalRule) : activeRules.every(evalRule);
+  });
 }
 
 function compareValues(valA: unknown, valB: unknown, ci: boolean): number {
@@ -222,6 +254,52 @@ export function applyPaginate<T>(
   };
 }
 
+function computeSummary<T>(items: T[]): RummageSummary {
+  if (items.length === 0) {
+    return {
+      count: 0,
+      avg_price: 0,
+      min_price: 0,
+      max_price: 0,
+      total_stock: 0,
+      active_count: 0,
+    };
+  }
+
+  let sumPrice = 0;
+  let minPrice = Number.POSITIVE_INFINITY;
+  let maxPrice = Number.NEGATIVE_INFINITY;
+  let hasPrice = false;
+  let totalStock = 0;
+  let activeCount = 0;
+
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    if (typeof rec.price === 'number' && Number.isFinite(rec.price)) {
+      hasPrice = true;
+      sumPrice += rec.price;
+      if (rec.price < minPrice) minPrice = rec.price;
+      if (rec.price > maxPrice) maxPrice = rec.price;
+    }
+    if (typeof rec.stock === 'number' && Number.isFinite(rec.stock)) {
+      totalStock += rec.stock;
+    }
+    if (rec.status === 'active') {
+      activeCount += 1;
+    }
+  }
+
+  return {
+    count: items.length,
+    avg_price: hasPrice ? Math.round((sumPrice / items.length) * 100) / 100 : 0,
+    min_price: hasPrice ? Math.round(minPrice * 100) / 100 : 0,
+    max_price: hasPrice ? Math.round(maxPrice * 100) / 100 : 0,
+    total_stock: totalStock,
+    active_count: activeCount,
+  };
+}
+
 function buildNormalizedSearch(searchParams: SearchParams): SearchParams {
   const active: SearchParams = {};
   for (const [field, criteria] of Object.entries(searchParams)) {
@@ -241,7 +319,13 @@ export function rummageEcto<T>(
   rummageParams: FormattedRummageParams,
   options: { defaultPerPage?: number } = {},
 ): RummageResult<T> {
-  const searched = applySearch(items, rummageParams.search);
+  const activeRules = (rummageParams.rules || []).filter(
+    (rule) => rule.search_term !== undefined && String(rule.search_term).trim() !== '',
+  );
+  const logic = rummageParams.logic === 'or' ? 'or' : 'and';
+
+  const searched = applySearch(items, rummageParams.search, activeRules, logic);
+  const summary = computeSummary(searched);
   const { sorted, state: sortState } = applySort(searched, rummageParams.sort);
   const { paged, state: paginateState } = applyPaginate(
     sorted,
@@ -268,8 +352,12 @@ export function rummageEcto<T>(
             })),
           };
 
+  const normalizedSearch = buildNormalizedSearch(rummageParams.search);
+
   const normalizedParams: FormattedRummageParams = {
-    search: buildNormalizedSearch(rummageParams.search),
+    search: normalizedSearch,
+    rules: activeRules,
+    logic,
     sort: normalizedSort,
     paginate:
       rummageParams.paginate && Object.keys(rummageParams.paginate).length > 0
@@ -279,11 +367,15 @@ export function rummageEcto<T>(
 
   return {
     results: paged,
+    filtered: sorted,
     rummage: {
       params: normalizedParams,
-      search: normalizedParams.search,
+      search: normalizedSearch,
+      rules: activeRules,
+      logic,
       sort: sortState,
       paginate: paginateState,
+      summary,
     },
   };
 }

@@ -20,7 +20,7 @@ function humanize(field: string): string {
 /**
  * Serializes nested query params in Phoenix/Rack bracket notation:
  * ?rummage[paginate][page]=2&rummage[paginate][per_page]=5
- * For multi-column sort arrays, uses indexed bracket notation so Express `qs`
+ * For multi-column sort and rule arrays, uses indexed bracket notation so Express `qs`
  * preserves exact order and nested objects cleanly.
  */
 export function buildRummageQueryString(
@@ -31,6 +31,12 @@ export function buildRummageQueryString(
 
   for (const [key, value] of Object.entries(params)) {
     if (value === undefined || value === null || value === '') continue;
+    // Omit default 'and' logic when there are no dynamic rules to keep URLs tidy
+    if (key === 'logic' && value === 'and' && (!Array.isArray(params.rules) || params.rules.length === 0)) {
+      continue;
+    }
+    if (Array.isArray(value) && value.length === 0) continue;
+
     const fullKey = prefix ? `${prefix}[${key}]` : key;
 
     if (Array.isArray(value)) {
@@ -61,6 +67,73 @@ export function buildIndexUrl(
 ): string {
   const qs = buildRummageQueryString({ [rummageKey]: rummageParams });
   return qs ? `${basePath}?${qs}` : basePath;
+}
+
+function elixirEscape(str: string): string {
+  return str.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+}
+
+export function generateElixirSnippet(rummage: RummageState, themeAdapter = 'modern'): string {
+  const searchEntries = Object.entries(rummage.search || {}).map(([field, cfg]) => {
+    const assocPart = cfg.assoc && cfg.assoc.length > 0
+      ? `"assoc" => [${cfg.assoc.map((a) => `"${elixirEscape(a)}"`).join(', ')}], `
+      : '';
+    return `      "${elixirEscape(field)}" => %{${assocPart}"search_type" => "${elixirEscape(cfg.search_type || 'ilike')}", "search_term" => "${elixirEscape(String(cfg.search_term || ''))}"}`;
+  });
+
+  const ruleEntries = (rummage.rules || []).map((rule) => {
+    const assocPart = rule.assoc && rule.assoc.length > 0
+      ? `"assoc" => [${rule.assoc.map((a) => `"${elixirEscape(a)}"`).join(', ')}], `
+      : '';
+    return `      %{"field" => "${elixirEscape(rule.field)}", ${assocPart}"search_type" => "${elixirEscape(rule.search_type)}", "search_term" => "${elixirEscape(rule.search_term)}"}`;
+  });
+
+  const sortFields = rummage.sort?.fields || [];
+  let sortBlock = '%{}';
+  if (sortFields.length === 1) {
+    const f = sortFields[0];
+    const assocPart = f.assoc.length > 0 ? `, "assoc" => [${f.assoc.map((a) => `"${elixirEscape(a)}"`).join(', ')}]` : '';
+    const ciPart = f.ci ? ', "ci" => true' : '';
+    sortBlock = `%{"field" => "${elixirEscape(f.name)}.${f.order}"${assocPart}${ciPart}}`;
+  } else if (sortFields.length > 1) {
+    const items = sortFields.map((f) => {
+      const assocPart = f.assoc.length > 0 ? `, "assoc" => [${f.assoc.map((a) => `"${elixirEscape(a)}"`).join(', ')}]` : '';
+      const ciPart = f.ci ? ', "ci" => true' : '';
+      return `      %{"name" => "${elixirEscape(f.name)}", "order" => "${f.order}"${assocPart}${ciPart}}`;
+    });
+    sortBlock = `%{\n    "fields" => [\n${items.join(',\n')}\n    ]\n  }`;
+  }
+
+  const paginateBlock = `%{"page" => "${rummage.paginate.page}", "per_page" => "${rummage.paginate.per_page}"}`;
+
+  const searchMapBody = searchEntries.length > 0 ? `\n${searchEntries.join(',\n')}\n    ` : '';
+  const rulesSection = ruleEntries.length > 0
+    ? `,\n  "logic" => "${rummage.logic}",\n  "rules" => [\n${ruleEntries.join(',\n')}\n  ]`
+    : '';
+
+  const elixirTheme = themeAdapter === 'bootstrap' ? ':bootstrap' : themeAdapter === 'compact' ? ':compact' : ':modern';
+
+  return `# config/config.exs
+config :rummage_phoenix, Rummage.Phoenix,
+  default_theme: ${elixirTheme},
+  default_per_page: ${rummage.paginate.per_page}
+
+# lib/my_app_web/controllers/product_controller.ex
+def index(conn, _params) do
+  rummage_params = %{
+    "search" => %{${searchMapBody}},
+    "sort" => ${sortBlock},
+    "paginate" => ${paginateBlock}${rulesSection}
+  }
+
+  {query, rummage} = Product |> Rummage.Ecto.rummage(rummage_params)
+  products = Repo.all(query)
+  render(conn, "index.html", products: products, rummage: rummage)
+end
+
+# lib/my_app_web/templates/product/index.html.eex
+<%= pagination_link(@conn, @rummage) %>
+<%= sort_link(@conn, @rummage, :price, "Price") %>`;
 }
 
 export const BootstrapAdapter = {
