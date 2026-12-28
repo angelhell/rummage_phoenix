@@ -4,84 +4,339 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Rummage.Phoenix</title>
-  <meta name="description" content="Full-support Search, Sort, and Paginate framework for Product and Category collections with Bootstrap view helpers, migrated from Elixir/Phoenix to Node.js.">
+  <meta name="description" content="Full-support Search, Sort, and Paginate framework for Product and Category collections with CRUD management and query inspector.">
   <meta property="og:title" content="Rummage.Phoenix">
-  <meta property="og:description" content="Full-support Search, Sort, and Paginate framework for Product and Category collections with Bootstrap view helpers, migrated from Elixir/Phoenix to Node.js.">
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap@4.6.2/dist/css/bootstrap.min.css">
+  <meta property="og:description" content="Full-support Search, Sort, and Paginate framework for Product and Category collections with CRUD management and query inspector.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem('rummage-theme');
+        var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+        if (saved === 'dark' || (!saved && prefersDark)) {
+          document.documentElement.classList.add('dark');
+        }
+      } catch (e) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
-  <div class="container py-4">
-    <div class="d-flex justify-content-between align-items-center mb-3 pb-2 border-bottom">
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a href="/products" class="brand">Rummage.Phoenix</a>
+      <nav class="topnav" aria-label="Primary">
+        <a href="/products" class="nav-link is-active">Catalog</a>
+        <button type="button" class="nav-link" id="navCategoriesBtn">Categories</button>
+        <button type="button" class="nav-link" id="navInspectorBtn">Inspector</button>
+      </nav>
+      <button type="button" class="btn btn-primary btn-sm" id="addProductBtn">Add Product</button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <div class="page-header">
       <div>
-        <h1 class="h3 mb-1">Listing Products</h1>
-        <p class="text-muted mb-0 small">Rummage.Phoenix — Search, Sort &amp; Paginate</p>
+        <h1 class="page-title">Product Catalog</h1>
+        <div class="page-meta" id="pageMeta">
+          <span id="metaCount"><%= rummage.paginate.total_count %> products</span>
+          <span aria-hidden="true">&middot;</span>
+          <span id="metaCategories"><%= categories.length %> categories</span>
+          <span aria-hidden="true">&middot;</span>
+          <span id="metaPage" class="tabular-nums">Page <%= rummage.paginate.page %> of <%= rummage.paginate.max_page %></span>
+        </div>
       </div>
-      <div>
-        <a href="/products" class="btn btn-outline-secondary btn-sm">Reset Filters</a>
+
+      <div class="toolbar">
+        <button type="button" class="btn btn-secondary btn-sm" id="multiSortToggleBtn" aria-pressed="false" title="Click multiple headers to stack sorts (or hold Shift while clicking)">
+          Multi-sort
+        </button>
+        <button type="button" class="btn btn-secondary btn-sm" id="inspectorToggleBtn" aria-expanded="false" aria-controls="inspectorPanel">
+          Query Inspector
+        </button>
+        <button type="button" class="btn btn-secondary btn-sm" id="resetDemoBtn">
+          Reset Demo
+        </button>
+        <button type="button" class="btn btn-secondary btn-sm btn-icon" id="themeToggleBtn" aria-label="Toggle dark mode" title="Toggle light / dark theme">
+          <svg id="themeIconMoon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+          </svg>
+          <svg id="themeIconSun" class="hidden" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="5"/>
+            <line x1="12" y1="1" x2="12" y2="3"/>
+            <line x1="12" y1="21" x2="12" y2="23"/>
+            <line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/>
+            <line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/>
+            <line x1="1" y1="12" x2="3" y2="12"/>
+            <line x1="21" y1="12" x2="23" y2="12"/>
+            <line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/>
+            <line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/>
+          </svg>
+        </button>
       </div>
     </div>
 
-    <div class="card mb-4">
-      <div class="card-body pb-2">
-        <%- helpers.searchForm(basePath, rummage, {
-          button_class: 'btn btn-primary',
-          button_label: 'Search',
-          form_class: 'form-inline',
-          fields: [
-            { field: 'name', label: 'Search by Product Name', search_type: 'ilike', placeholder: 'e.g. Elixir' },
-            { field: 'price', label: 'Search by Price', search_type: 'eq', placeholder: 'e.g. 42' },
-            { field: 'category_name', label: 'Search by Category Name', search_type: 'ilike', assoc: ['category'], placeholder: 'e.g. Books' }
-          ]
-        }) %>
-      </div>
+    <div id="errorBanner" class="banner-error hidden" role="alert">
+      <span id="errorBannerText"></span>
+      <button type="button" class="btn btn-sm btn-ghost" id="errorDismissBtn">Dismiss</button>
     </div>
 
-    <div class="d-flex justify-content-between align-items-center mb-2">
-      <div class="text-muted small">
-        Showing <strong><%= products.length %></strong> of <strong><%= rummage.paginate.total_count %></strong> products
-        (Page <%= rummage.paginate.page %> of <%= rummage.paginate.max_page %>)
+    <!-- Collapsible Rummage Query & API Inspector -->
+    <section id="inspectorPanel" class="panel inspector hidden" aria-label="Rummage Query Inspector">
+      <div class="inspector-header">
+        <h2 class="inspector-title">Rummage Query &amp; API Inspector</h2>
+        <div class="presets-row">
+          <span class="chips-label">Presets:</span>
+          <button type="button" class="btn btn-secondary btn-sm" data-preset="books-price">Books by price</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-preset="over-100">Over $100</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-preset="multi-sort">Category + Price</button>
+        </div>
       </div>
-      <div class="btn-group btn-group-sm" role="group" aria-label="Per page">
-        <% const currentPerPage = rummage.paginate.per_page; %>
-        <% [2, 5, 10, -1].forEach((pp) => { %>
-          <a
-            href="<%= helpers.buildIndexUrl(basePath, { ...rummage.params, paginate: { per_page: pp, page: 1 } }) %>"
-            class="btn <%= currentPerPage === pp ? 'btn-secondary' : 'btn-outline-secondary' %>"
-          ><%= pp === -1 ? 'All' : pp + ' / page' %></a>
-        <% }) %>
-      </div>
-    </div>
+      <div class="inspector-body">
+        <div class="inspector-row">
+          <div class="inspector-row-header">
+            <span class="inspector-label">API Endpoint URL</span>
+            <button type="button" class="btn btn-secondary btn-sm" id="copyUrlBtn">Copy URL</button>
+          </div>
+          <pre class="code-box" id="inspectorApiUrl">/api/products<%= queryString ? '?' + queryString : '' %></pre>
+        </div>
 
-    <div class="table-responsive">
-      <table class="table table-striped table-bordered">
-        <thead class="thead-light">
-          <tr>
-            <th><%- helpers.sortLink(basePath, rummage, 'name', 'Name', { ci: true }) %></th>
-            <th><%- helpers.sortLink(basePath, rummage, 'price', 'Price') %></th>
-            <th><%- helpers.sortLink(basePath, rummage, 'category_name', 'Category Name', { assoc: ['category'], ci: true }) %></th>
-          </tr>
-        </thead>
-        <tbody>
-          <% if (products.length === 0) { %>
+        <div class="inspector-row">
+          <div class="inspector-row-header">
+            <span class="inspector-label">cURL Request</span>
+            <button type="button" class="btn btn-secondary btn-sm" id="copyCurlBtn">Copy cURL</button>
+          </div>
+          <pre class="code-box" id="inspectorCurl"></pre>
+        </div>
+
+        <div class="inspector-row">
+          <div class="inspector-row-header">
+            <div class="segmented" role="tablist" aria-label="Inspector payload view">
+              <button type="button" role="tab" aria-selected="true" class="is-active" data-inspector-tab="params">Params JSON</button>
+              <button type="button" role="tab" aria-selected="false" data-inspector-tab="response">API Response</button>
+            </div>
+            <button type="button" class="btn btn-secondary btn-sm" id="copyJsonBtn">Copy JSON</button>
+          </div>
+          <pre class="code-box code-json" id="inspectorJson"></pre>
+        </div>
+      </div>
+    </section>
+
+    <!-- Search & Filter Bar -->
+    <section class="panel filter-bar" aria-label="Search and filter products">
+      <form id="filterForm" action="/products" method="get" novalidate>
+        <div class="filter-grid">
+          <div class="field">
+            <label class="field-label" for="searchName">Product name</label>
+            <input
+              type="search"
+              id="searchName"
+              class="input"
+              name="rummage[search][name][search_term]"
+              placeholder="Search as you type (e.g. Elixir, Monitor)"
+              value="<%= rummage.search.name ? (rummage.search.name.search_term || '') : '' %>"
+              autocomplete="off"
+            >
+          </div>
+
+          <div class="field">
+            <label class="field-label" for="searchPrice">Price filter</label>
+            <div class="price-group">
+              <% const currentPriceOp = rummage.search.price ? (rummage.search.price.search_type || 'eq') : 'gteq'; %>
+              <select id="searchPriceOp" class="select" aria-label="Price comparison operator">
+                <option value="eq" <%= currentPriceOp === 'eq' ? 'selected' : '' %>>=</option>
+                <option value="gt" <%= currentPriceOp === 'gt' ? 'selected' : '' %>>&gt;</option>
+                <option value="gteq" <%= currentPriceOp === 'gteq' ? 'selected' : '' %>>&gt;=</option>
+                <option value="lt" <%= currentPriceOp === 'lt' ? 'selected' : '' %>>&lt;</option>
+                <option value="lteq" <%= currentPriceOp === 'lteq' ? 'selected' : '' %>>&lt;=</option>
+              </select>
+              <input
+                type="number"
+                id="searchPrice"
+                class="input tabular-nums"
+                step="0.01"
+                min="0"
+                placeholder="e.g. 50.00"
+                value="<%= rummage.search.price ? (rummage.search.price.search_term || '') : '' %>"
+              >
+            </div>
+          </div>
+
+          <div class="field">
+            <label class="field-label" for="searchCategory">Category</label>
+            <% const currentCat = rummage.search.category_name ? (rummage.search.category_name.search_term || '') : ''; %>
+            <select id="searchCategory" class="select">
+              <option value="">All categories</option>
+              <% categories.forEach((cat) => { %>
+                <option value="<%= cat.category_name %>" <%= currentCat.toLowerCase() === cat.category_name.toLowerCase() ? 'selected' : '' %>><%= cat.category_name %></option>
+              <% }) %>
+            </select>
+          </div>
+
+          <div class="filter-actions">
+            <button type="button" class="btn btn-secondary" id="clearFiltersBtn">Reset</button>
+          </div>
+        </div>
+
+        <div id="activeChipsRow" class="chips-row hidden" aria-label="Active filters and sorts"></div>
+      </form>
+    </section>
+
+    <!-- Data Table Panel -->
+    <section class="panel table-panel" id="tablePanel" aria-label="Products table">
+      <div class="table-toolbar">
+        <span class="table-hint" id="tableSummary">
+          Showing <strong class="tabular-nums"><%= products.length %></strong> of <strong class="tabular-nums"><%= rummage.paginate.total_count %></strong> products
+        </span>
+        <span class="table-hint">Hold <span class="mono">Shift</span> + click headers (or toggle Multi-sort) to sort by multiple columns.</span>
+      </div>
+
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
             <tr>
-              <td colspan="3" class="text-center text-muted py-4">No products matched your rummage search criteria.</td>
+              <th class="col-id">
+                <button type="button" class="sort-btn" data-sort-field="id">
+                  ID <span class="sort-indicator" data-sort-indicator="id">&varr;</span>
+                </button>
+              </th>
+              <th>
+                <button type="button" class="sort-btn" data-sort-field="name" data-sort-ci="true">
+                  Name <span class="sort-indicator" data-sort-indicator="name">&varr;</span>
+                </button>
+              </th>
+              <th class="col-price">
+                <button type="button" class="sort-btn" data-sort-field="price">
+                  Price <span class="sort-indicator" data-sort-indicator="price">&varr;</span>
+                </button>
+              </th>
+              <th class="col-category">
+                <button type="button" class="sort-btn" data-sort-field="category_name" data-sort-assoc="category" data-sort-ci="true">
+                  Category <span class="sort-indicator" data-sort-indicator="category_name">&varr;</span>
+                </button>
+              </th>
+              <th class="col-actions">Actions</th>
             </tr>
-          <% } else { %>
-            <% products.forEach((product) => { %>
+          </thead>
+          <tbody id="productsTbody">
+            <% if (products.length === 0) { %>
               <tr>
-                <td><%= product.name %></td>
-                <td>$<%= product.price.toFixed(2) %></td>
-                <td><%= product.category ? product.category.category_name : '—' %></td>
+                <td colspan="5" class="empty-cell">
+                  <div class="empty-state">
+                    <h3 class="empty-title">No products match your filters</h3>
+                    <p class="empty-desc">Try loosening your search terms or clear active filters to browse all products.</p>
+                  </div>
+                </td>
               </tr>
-            <% }) %>
-          <% } %>
-        </tbody>
-      </table>
-    </div>
+            <% } else { %>
+              <% products.forEach((product) => { %>
+                <tr data-product-id="<%= product.id %>">
+                  <td class="col-id mono">#<%= product.id %></td>
+                  <td class="product-name"><%= product.name %></td>
+                  <td class="col-price mono">$<%= product.price.toFixed(2) %></td>
+                  <td class="col-category category-text"><%= product.category ? product.category.category_name : '—' %></td>
+                  <td class="col-actions">
+                    <div class="row-actions">
+                      <button type="button" class="btn btn-ghost btn-sm" data-action="edit" data-id="<%= product.id %>">Edit</button>
+                      <button type="button" class="btn btn-danger-ghost btn-sm" data-action="delete" data-id="<%= product.id %>">Delete</button>
+                    </div>
+                  </td>
+                </tr>
+              <% }) %>
+            <% } %>
+          </tbody>
+        </table>
+      </div>
 
-    <div class="d-flex justify-content-center mt-3">
-      <%- helpers.paginationWithAllLink(basePath, rummage) %>
+      <div class="pagination-footer">
+        <nav aria-label="Product pagination">
+          <ul class="pagination-list" id="paginationList"></ul>
+        </nav>
+
+        <div class="segmented" role="group" aria-label="Items per page" id="perPageGroup">
+          <% [2, 5, 10, -1].forEach((pp) => { %>
+            <button type="button" data-per-page="<%= pp %>" class="<%= rummage.paginate.per_page === pp ? 'is-active' : '' %>">
+              <%= pp === -1 ? 'All' : pp + ' / page' %>
+            </button>
+          <% }) %>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Add / Edit Product Modal -->
+  <dialog id="productModal" class="modal" aria-labelledby="productModalTitle">
+    <form id="productForm" novalidate>
+      <div class="modal-header">
+        <h2 class="modal-title" id="productModalTitle">Add Product</h2>
+        <button type="button" class="btn btn-ghost btn-sm" data-close-modal="productModal" aria-label="Close">Close</button>
+      </div>
+      <div class="modal-body">
+        <input type="hidden" id="productIdInput">
+        <div class="field">
+          <label class="field-label" for="productNameInput">Product name</label>
+          <input type="text" id="productNameInput" class="input" maxlength="120" required placeholder="e.g. Ergonomic Laptop Stand">
+          <span class="field-error" id="productNameError"></span>
+        </div>
+        <div class="field">
+          <label class="field-label" for="productPriceInput">Price (USD)</label>
+          <input type="number" id="productPriceInput" class="input mono" step="0.01" min="0" max="1000000" required placeholder="0.00">
+          <span class="field-error" id="productPriceError"></span>
+        </div>
+        <div class="field">
+          <label class="field-label" for="productCategoryInput">Category</label>
+          <select id="productCategoryInput" class="select" required></select>
+          <span class="field-error" id="productCategoryError"></span>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" data-close-modal="productModal">Cancel</button>
+        <button type="submit" class="btn btn-primary" id="productSubmitBtn">Save Product</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Delete Confirmation Modal -->
+  <dialog id="deleteModal" class="modal" aria-labelledby="deleteModalTitle">
+    <div class="modal-header">
+      <h2 class="modal-title" id="deleteModalTitle">Delete Product</h2>
+      <button type="button" class="btn btn-ghost btn-sm" data-close-modal="deleteModal" aria-label="Close">Close</button>
     </div>
-  </div>
+    <div class="modal-body">
+      <p style="margin: 0; color: var(--text-secondary);">
+        Are you sure you want to delete <strong id="deleteProductName" style="color: var(--text);"></strong>? This updates the in-memory catalog immediately.
+      </p>
+    </div>
+    <div class="modal-footer">
+      <button type="button" class="btn btn-secondary" data-close-modal="deleteModal">Cancel</button>
+      <button type="button" class="btn btn-danger" id="confirmDeleteBtn">Delete Product</button>
+    </div>
+  </dialog>
+
+  <!-- Manage Categories Modal -->
+  <dialog id="categoriesModal" class="modal modal-wide" aria-labelledby="categoriesModalTitle">
+    <div class="modal-header">
+      <h2 class="modal-title" id="categoriesModalTitle">Manage Categories</h2>
+      <button type="button" class="btn btn-ghost btn-sm" data-close-modal="categoriesModal" aria-label="Close">Close</button>
+    </div>
+    <div class="modal-body">
+      <form id="createCategoryForm" class="cat-create-row" novalidate>
+        <input type="text" id="newCategoryNameInput" class="input" maxlength="60" placeholder="New category name (e.g. Audio Gear)" aria-label="New category name">
+        <button type="submit" class="btn btn-primary">Add</button>
+      </form>
+      <span class="field-error" id="categoryModalError"></span>
+      <div class="cat-list" id="categoryManagerList"></div>
+    </div>
+    <div class="modal-footer">
+      <button type="button" class="btn btn-secondary" data-close-modal="categoriesModal">Done</button>
+    </div>
+  </dialog>
+
+  <div id="toastContainer" class="toast-container" aria-live="polite" aria-atomic="true"></div>
+
+  <script id="initialState" type="application/json"><%- initialStateJson %></script>
+  <script src="/app.js" defer></script>
 </body>
 </html>

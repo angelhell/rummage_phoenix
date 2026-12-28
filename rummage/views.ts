@@ -2,7 +2,7 @@ import { rummageConfig } from './config.js';
 import type { RummageState } from './ecto.js';
 import type { FormattedRummageParams } from './controllers.js';
 
-function escapeHtml(value: string | number): string {
+export function escapeHtml(value: string | number): string {
   return String(value)
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
@@ -20,6 +20,8 @@ function humanize(field: string): string {
 /**
  * Serializes nested query params in Phoenix/Rack bracket notation:
  * ?rummage[paginate][page]=2&rummage[paginate][per_page]=5
+ * For multi-column sort arrays, uses indexed bracket notation so Express `qs`
+ * preserves exact order and nested objects cleanly.
  */
 export function buildRummageQueryString(
   params: Record<string, unknown>,
@@ -28,13 +30,19 @@ export function buildRummageQueryString(
   const pairs: string[] = [];
 
   for (const [key, value] of Object.entries(params)) {
-    if (value === undefined || value === null) continue;
+    if (value === undefined || value === null || value === '') continue;
     const fullKey = prefix ? `${prefix}[${key}]` : key;
 
     if (Array.isArray(value)) {
-      for (const item of value) {
-        pairs.push(`${encodeURIComponent(`${fullKey}[]`)}=${encodeURIComponent(String(item))}`);
-      }
+      value.forEach((item, index) => {
+        if (item === undefined || item === null) return;
+        if (typeof item === 'object') {
+          const nested = buildRummageQueryString(item as Record<string, unknown>, `${fullKey}[${index}]`);
+          if (nested) pairs.push(nested);
+        } else {
+          pairs.push(`${encodeURIComponent(`${fullKey}[]`)}=${encodeURIComponent(String(item))}`);
+        }
+      });
     } else if (typeof value === 'object') {
       const nested = buildRummageQueryString(value as Record<string, unknown>, fullKey);
       if (nested) pairs.push(nested);
@@ -65,10 +73,10 @@ export const BootstrapAdapter = {
     const safeUrl = escapeHtml(url);
 
     if (state === 'disabled') {
-      return `<li class="page-item disabled"><a class="page-link" href="${safeUrl}" tabindex="-1">${safeText}</a></li>`;
+      return `<li class="page-item disabled"><a class="page-link" href="${safeUrl}" tabindex="-1" aria-disabled="true">${safeText}</a></li>`;
     }
     if (state === 'active') {
-      return `<li class="page-item active"><a class="page-link" href="${safeUrl}">${safeText} <span class="sr-only">(current)</span></a></li>`;
+      return `<li class="page-item active"><a class="page-link" href="${safeUrl}" aria-current="page">${safeText} <span class="sr-only">(current)</span></a></li>`;
     }
     return `<li class="page-item"><a class="page-link" href="${safeUrl}">${safeText}</a></li>`;
   },
@@ -81,7 +89,7 @@ export const BootstrapAdapter = {
     const safeUrl = escapeHtml(url);
     const safeName = escapeHtml(name);
     if (opts.img) {
-      return `<a class="page-link" href="${safeUrl}">${safeName} <img src="${escapeHtml(opts.img)}" height="${opts.imgHt ?? 10}" width="${opts.imgWd ?? 10}"></a>`;
+      return `<a class="page-link" href="${safeUrl}">${safeName} <img src="${escapeHtml(opts.img)}" height="${opts.imgHt ?? 10}" width="${opts.imgWd ?? 10}" alt=""></a>`;
     }
     if (opts.text) {
       return `<a class="page-link" href="${safeUrl}">${safeName} ${escapeHtml(opts.text)}</a>`;
@@ -240,7 +248,6 @@ export function sortLink(
   const descText = opts.desc_text ?? '↓';
   const rummageKey = opts.rummage_key ?? 'rummage';
 
-  // Drop pagination unless showing the entire result set (per_page == -1)
   const baseParams: Partial<FormattedRummageParams> =
     rummage.params.paginate && Number(rummage.params.paginate.per_page) === -1
       ? { ...rummage.params }
@@ -250,26 +257,49 @@ export function sortLink(
   if (opts.assoc && opts.assoc.length > 0) extraSortMeta.assoc = opts.assoc;
   if (opts.ci) extraSortMeta.ci = true;
 
-  const sameField =
-    sortParams.name === field &&
-    JSON.stringify(sortParams.assoc ?? []) === JSON.stringify(opts.assoc ?? []);
+  const matchIndex = Array.isArray(sortParams.fields)
+    ? sortParams.fields.findIndex(
+        (f) => f.name === field && JSON.stringify(f.assoc ?? []) === JSON.stringify(opts.assoc ?? []),
+      )
+    : -1;
 
-  if (sameField && sortParams.order === 'asc') {
+  const matchedField =
+    matchIndex >= 0
+      ? sortParams.fields[matchIndex]
+      : sortParams.name === field &&
+          JSON.stringify(sortParams.assoc ?? []) === JSON.stringify(opts.assoc ?? [])
+        ? { order: sortParams.order }
+        : null;
+
+  const prioritySuffix =
+    Array.isArray(sortParams.fields) && sortParams.fields.length > 1 && matchIndex >= 0
+      ? ` ${matchIndex + 1}`
+      : '';
+
+  if (matchedField && matchedField.order === 'asc') {
     const nextParams = {
       ...baseParams,
       sort: { name: field, order: 'desc', ...extraSortMeta },
     };
     const url = buildIndexUrl(basePath, nextParams, rummageKey);
-    return BootstrapAdapter.sortTextOrImage(url, { img: descIcon, text: descText }, displayName);
+    return BootstrapAdapter.sortTextOrImage(
+      url,
+      { img: descIcon, text: `${descText}${prioritySuffix}` },
+      displayName,
+    );
   }
 
-  if (sameField && sortParams.order === 'desc') {
+  if (matchedField && matchedField.order === 'desc') {
     const nextParams = {
       ...baseParams,
       sort: { name: field, order: 'asc', ...extraSortMeta },
     };
     const url = buildIndexUrl(basePath, nextParams, rummageKey);
-    return BootstrapAdapter.sortTextOrImage(url, { img: ascIcon, text: ascText }, displayName);
+    return BootstrapAdapter.sortTextOrImage(
+      url,
+      { img: ascIcon, text: `${ascText}${prioritySuffix}` },
+      displayName,
+    );
   }
 
   const nextParams = {
@@ -302,12 +332,14 @@ export function searchForm(
   linkParams: SearchFormParams,
 ): string {
   const search = rummage.search || {};
-  const sortJson = rummage.params.sort && Object.keys(rummage.params.sort).length > 0
-    ? JSON.stringify(rummage.params.sort)
-    : '';
-  const paginateJson = rummage.params.paginate && Object.keys(rummage.params.paginate).length > 0
-    ? JSON.stringify(rummage.params.paginate)
-    : '';
+  const sortJson =
+    rummage.params.sort && Object.keys(rummage.params.sort).length > 0
+      ? JSON.stringify(rummage.params.sort)
+      : '';
+  const paginateJson =
+    rummage.params.paginate && Object.keys(rummage.params.paginate).length > 0
+      ? JSON.stringify(rummage.params.paginate)
+      : '';
 
   const buttonClass = linkParams.button_class ?? 'btn btn-primary';
   const buttonLabel = linkParams.button_label ?? 'Search';
