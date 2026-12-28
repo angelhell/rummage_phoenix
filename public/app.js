@@ -4,6 +4,68 @@
   const initialEl = document.getElementById('initialState');
   const initialState = initialEl ? JSON.parse(initialEl.textContent || '{}') : {};
   const SAVED_VIEWS_KEY = 'rummage-saved-views';
+  const COLUMNS_STORAGE_KEY = 'rummage-columns-v1';
+
+  const DEFAULT_COLUMNS = [
+    { key: 'id', label: 'ID', visible: true, locked: false, sortField: 'id', className: 'col-id' },
+    { key: 'sku', label: 'SKU', visible: true, locked: false, sortField: 'sku', className: 'col-sku' },
+    { key: 'name', label: 'Name', visible: true, locked: true, sortField: 'name', sortCi: true, className: 'product-name' },
+    { key: 'price', label: 'Price', visible: true, locked: false, sortField: 'price', className: 'col-price' },
+    { key: 'stock', label: 'Stock', visible: true, locked: false, sortField: 'stock', className: 'col-stock' },
+    { key: 'status', label: 'Status', visible: true, locked: false, sortField: 'status', className: 'col-status' },
+    { key: 'category', label: 'Category', visible: true, locked: false, sortField: 'category_name', sortAssoc: 'category', sortCi: true, className: 'col-category' },
+    { key: 'actions', label: 'Actions', visible: true, locked: true, className: 'col-actions' },
+  ];
+
+  function normalizeColumns(raw) {
+    const byKey = new Map(DEFAULT_COLUMNS.map((c) => [c.key, { ...c }]));
+    const result = [];
+    const seen = new Set();
+    if (Array.isArray(raw)) {
+      for (const item of raw) {
+        if (!item || typeof item.key !== 'string') continue;
+        const base = byKey.get(item.key);
+        if (!base || seen.has(item.key)) continue;
+        seen.add(item.key);
+        result.push({
+          ...base,
+          visible: base.locked ? true : item.visible !== false,
+        });
+      }
+    }
+    for (const def of DEFAULT_COLUMNS) {
+      if (!seen.has(def.key)) {
+        result.push({ ...def });
+      }
+    }
+    return result;
+  }
+
+  function encodeViewState(viewObj) {
+    const json = JSON.stringify(viewObj);
+    const bytes = new TextEncoder().encode(json);
+    let binary = '';
+    for (let i = 0; i < bytes.length; i++) {
+      binary += String.fromCharCode(bytes[i]);
+    }
+    return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+
+  function decodeViewState(token) {
+    try {
+      let b64 = String(token).replace(/-/g, '+').replace(/_/g, '/');
+      while (b64.length % 4) b64 += '=';
+      const binary = atob(b64);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+      const parsed = JSON.parse(new TextDecoder().decode(bytes));
+      return parsed && typeof parsed === 'object' ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
 
   const state = {
     products: initialState.products || [],
@@ -15,10 +77,26 @@
       logic: 'and',
       sort: { name: '', order: '', fields: [] },
       paginate: { page: 1, per_page: 5, max_page: 1, total_count: 0 },
-      summary: { count: 0, avg_price: 0, min_price: 0, max_price: 0, total_stock: 0, active_count: 0 },
+      summary: {
+        count: 0,
+        avg_price: 0,
+        min_price: 0,
+        max_price: 0,
+        total_stock: 0,
+        active_count: 0,
+        low_stock_threshold: 5,
+        low_stock_count: 0,
+        out_of_stock_count: 0,
+        category_breakdown: [],
+      },
     },
     queryString: initialState.queryString || '',
     elixirSnippet: initialState.elixirSnippet || '',
+    undoCount: Number(initialState.undo_available || 0),
+    undoLabel: initialState.undo_label || null,
+    lowStockThreshold: Number(initialState.rummage?.summary?.low_stock_threshold ?? 5),
+    columns: normalizeColumns(null),
+    columnsPopoverOpen: false,
     search: {
       name: '',
       priceOp: 'gteq',
@@ -37,12 +115,19 @@
     inspectorOpen: false,
     inspectorTab: 'params',
     lastApiResponse: null,
+    runnerResult: {
+      statusText: 'Ready to execute /api/... request',
+      latencyText: '',
+      ok: true,
+      payloadText: '',
+    },
     selectedIds: new Set(),
     savedViews: [],
     pendingDeleteMode: null, // { type: 'single', id, name } | { type: 'bulk', ids }
     editingCategoryId: null,
     activeDrawerProduct: null,
     importFormat: 'csv',
+    pendingShareHydrate: false,
     requestSeq: 0,
   };
 
@@ -89,13 +174,69 @@
     };
 
     try {
-      const raw = localStorage.getItem(SAVED_VIEWS_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw);
+      const rawViews = localStorage.getItem(SAVED_VIEWS_KEY);
+      if (rawViews) {
+        const parsed = JSON.parse(rawViews);
         if (Array.isArray(parsed)) state.savedViews = parsed;
       }
+      const rawCols = localStorage.getItem(COLUMNS_STORAGE_KEY);
+      if (rawCols) {
+        state.columns = normalizeColumns(JSON.parse(rawCols));
+      }
     } catch {
-      state.savedViews = [];
+      // ignore storage errors
+    }
+
+    try {
+      const urlParams = new URLSearchParams(window.location.search);
+      const sharedToken = urlParams.get('view');
+      if (sharedToken) {
+        const shared = decodeViewState(sharedToken);
+        if (shared) {
+          if (shared.search && typeof shared.search === 'object') {
+            state.search = {
+              name: String(shared.search.name || ''),
+              priceOp: String(shared.search.priceOp || 'gteq'),
+              priceValue: String(shared.search.priceValue || ''),
+              category: String(shared.search.category || ''),
+              status: String(shared.search.status || ''),
+            };
+          }
+          if (Array.isArray(shared.rules)) {
+            state.rules = shared.rules.map((r) => ({
+              field: r.field || 'name',
+              search_type: r.search_type || 'ilike',
+              search_term: String(r.search_term || ''),
+            }));
+            state.rulesOpen = state.rules.length > 0;
+          }
+          if (shared.logic === 'or' || shared.logic === 'and') {
+            state.logic = shared.logic;
+          }
+          if (Array.isArray(shared.sortFields)) {
+            state.sortFields = shared.sortFields.map((f) => ({
+              name: f.name,
+              order: f.order === 'desc' ? 'desc' : 'asc',
+              assoc: Array.isArray(f.assoc) ? f.assoc : [],
+              ci: Boolean(f.ci),
+            }));
+          }
+          if (shared.perPage !== undefined) {
+            state.perPage = Number(shared.perPage) || 5;
+          }
+          if (shared.lowStockThreshold !== undefined) {
+            const t = Number(shared.lowStockThreshold);
+            if (Number.isFinite(t) && t >= 0) state.lowStockThreshold = Math.min(Math.floor(t), 1000);
+          }
+          if (Array.isArray(shared.columns)) {
+            state.columns = normalizeColumns(shared.columns);
+          }
+          state.page = 1;
+          state.pendingShareHydrate = true;
+        }
+      }
+    } catch {
+      // ignore invalid URL view token
     }
   }
   hydrateFromInitial();
@@ -157,8 +298,17 @@
   const summaryRange = document.getElementById('summaryRange');
   const summaryStock = document.getElementById('summaryStock');
   const summaryActive = document.getElementById('summaryActive');
+  const lowStockThresholdInput = document.getElementById('lowStockThresholdInput');
+  const summaryLowStockBtn = document.getElementById('summaryLowStockBtn');
+  const summaryLowStock = document.getElementById('summaryLowStock');
+  const summaryOutOfStock = document.getElementById('summaryOutOfStock');
+
+  const categoryChartBar = document.getElementById('categoryChartBar');
+  const categoryChartLegend = document.getElementById('categoryChartLegend');
+  const clearCategoryChartBtn = document.getElementById('clearCategoryChartBtn');
 
   const savedViewsList = document.getElementById('savedViewsList');
+  const shareViewBtn = document.getElementById('shareViewBtn');
   const saveViewBtn = document.getElementById('saveViewBtn');
   const saveViewModal = document.getElementById('saveViewModal');
   const saveViewForm = document.getElementById('saveViewForm');
@@ -169,16 +319,25 @@
   const bulkInfo = document.getElementById('bulkInfo');
   const bulkCategorySelect = document.getElementById('bulkCategorySelect');
   const bulkReassignBtn = document.getElementById('bulkReassignBtn');
+  const bulkStatusSelect = document.getElementById('bulkStatusSelect');
+  const bulkStatusBtn = document.getElementById('bulkStatusBtn');
   const bulkDeleteBtn = document.getElementById('bulkDeleteBtn');
   const bulkClearBtn = document.getElementById('bulkClearBtn');
-  const selectAllCheckbox = document.getElementById('selectAllCheckbox');
+  let selectAllCheckbox = document.getElementById('selectAllCheckbox');
 
   const tableSummary = document.getElementById('tableSummary');
   const tablePanel = document.getElementById('tablePanel');
+  const productsThead = document.getElementById('productsThead');
   const productsTbody = document.getElementById('productsTbody');
   const paginationList = document.getElementById('paginationList');
   const perPageGroup = document.getElementById('perPageGroup');
 
+  const columnsBtn = document.getElementById('columnsBtn');
+  const columnsPopover = document.getElementById('columnsPopover');
+  const columnsPopoverList = document.getElementById('columnsPopoverList');
+  const resetColumnsBtn = document.getElementById('resetColumnsBtn');
+
+  const undoBtn = document.getElementById('undoBtn');
   const themeAdapterSelect = document.getElementById('themeAdapterSelect');
   const multiSortToggleBtn = document.getElementById('multiSortToggleBtn');
   const inspectorToggleBtn = document.getElementById('inspectorToggleBtn');
@@ -188,6 +347,16 @@
   const inspectorApiUrl = document.getElementById('inspectorApiUrl');
   const inspectorCurl = document.getElementById('inspectorCurl');
   const inspectorJson = document.getElementById('inspectorJson');
+
+  const runnerControls = document.getElementById('runnerControls');
+  const runnerMethodSelect = document.getElementById('runnerMethodSelect');
+  const runnerPathInput = document.getElementById('runnerPathInput');
+  const runnerFillCurrentBtn = document.getElementById('runnerFillCurrentBtn');
+  const runnerSendBtn = document.getElementById('runnerSendBtn');
+  const runnerBodyWrap = document.getElementById('runnerBodyWrap');
+  const runnerBodyInput = document.getElementById('runnerBodyInput');
+  const runnerStatusText = document.getElementById('runnerStatusText');
+  const runnerLatencyText = document.getElementById('runnerLatencyText');
 
   const themeToggleBtn = document.getElementById('themeToggleBtn');
   const themeIconMoon = document.getElementById('themeIconMoon');
@@ -266,13 +435,60 @@
     category_name: 'Category',
   };
 
-  function showToast(message, isError) {
-    const toast = el('div', {
-      className: isError ? 'toast is-error' : 'toast',
-      textContent: message,
-    });
+  function syncUndoMeta(payload) {
+    if (payload && payload.undo_available !== undefined) {
+      state.undoCount = Number(payload.undo_available) || 0;
+      state.undoLabel = payload.undo_label || null;
+    }
+    undoBtn.disabled = state.undoCount === 0;
+    undoBtn.title = state.undoLabel
+      ? `Undo: ${state.undoLabel} (U)`
+      : 'Undo last catalog change (U)';
+  }
+
+  async function performUndo() {
+    undoBtn.disabled = true;
+    try {
+      const response = await fetch('/api/undo', { method: 'POST' });
+      const payload = await response.json();
+      if (!response.ok) {
+        throw new Error(payload.error || 'Nothing to undo.');
+      }
+      state.selectedIds.clear();
+      syncUndoMeta(payload);
+      await refreshCategories();
+      await fetchProducts();
+      showToast(`Undid: ${payload.label}`);
+    } catch (err) {
+      syncUndoMeta();
+      showToast(err instanceof Error ? err.message : 'Unable to undo.', true);
+    }
+  }
+
+  function showToast(message, optsOrIsError) {
+    const isError = typeof optsOrIsError === 'boolean' ? optsOrIsError : Boolean(optsOrIsError && optsOrIsError.isError);
+    const undoable = Boolean(typeof optsOrIsError === 'object' && optsOrIsError && optsOrIsError.undoable && state.undoCount > 0);
+
+    const children = [el('span', { textContent: message })];
+    let timerId = null;
+
+    const toast = el('div', { className: isError ? 'toast is-error' : 'toast' }, children);
+    if (undoable) {
+      const undoToastBtn = el('button', {
+        type: 'button',
+        className: 'toast-undo-btn',
+        textContent: 'Undo',
+        onClick: () => {
+          if (timerId) clearTimeout(timerId);
+          toast.remove();
+          performUndo();
+        },
+      });
+      toast.appendChild(undoToastBtn);
+    }
+
     toastContainer.appendChild(toast);
-    setTimeout(() => toast.remove(), 3200);
+    timerId = setTimeout(() => toast.remove(), undoable ? 5000 : 3200);
   }
 
   function showError(message) {
@@ -422,8 +638,11 @@
     const skipUrlSync = Boolean(opts && opts.skipUrlSync);
     const seq = ++state.requestSeq;
     const qs = getQueryString();
-    const adapterParam = `adapter=${encodeURIComponent(state.themeAdapter)}`;
-    const apiUrl = qs ? `/api/products?${qs}&${adapterParam}` : `/api/products?${adapterParam}`;
+    const extraParams = [
+      `adapter=${encodeURIComponent(state.themeAdapter)}`,
+      `low_stock_threshold=${encodeURIComponent(String(state.lowStockThreshold))}`,
+    ].join('&');
+    const apiUrl = qs ? `/api/products?${qs}&${extraParams}` : `/api/products?${extraParams}`;
     const pageUrl = qs ? `/products?${qs}` : '/products';
 
     tablePanel.classList.add('is-loading');
@@ -444,8 +663,8 @@
       state.page = state.rummage.paginate.page;
       state.perPage = state.rummage.paginate.per_page;
       state.lastApiResponse = payload;
+      syncUndoMeta(payload);
 
-      // Sync active drawer product if still open
       if (state.activeDrawerProduct) {
         const updated = state.products.find((p) => p.id === state.activeDrawerProduct.id);
         if (updated) {
@@ -476,6 +695,7 @@
       throw new Error(payload.error || 'Failed to load categories.');
     }
     state.categories = payload.data || [];
+    syncUndoMeta(payload);
     renderCategoryOptions();
     renderCategoryManager();
     renderMetaAndSummary();
@@ -490,6 +710,10 @@
       max_price: 0,
       total_stock: 0,
       active_count: 0,
+      low_stock_threshold: state.lowStockThreshold,
+      low_stock_count: 0,
+      out_of_stock_count: 0,
+      category_breakdown: [],
     };
 
     metaCount.textContent = `${total_count} ${total_count === 1 ? 'product' : 'products'}`;
@@ -502,12 +726,77 @@
     summaryStock.textContent = String(sum.total_stock);
     summaryActive.textContent = String(sum.active_count);
 
+    if (document.activeElement !== lowStockThresholdInput) {
+      lowStockThresholdInput.value = String(state.lowStockThreshold);
+    }
+    const lowCount = Number(sum.low_stock_count || 0);
+    const outCount = Number(sum.out_of_stock_count || 0);
+    summaryLowStock.textContent = String(lowCount);
+    summaryLowStock.className = outCount > 0 ? 'stock-zero' : lowCount > 0 ? 'stock-low' : '';
+    summaryOutOfStock.textContent = outCount > 0 ? `(${outCount} out)` : '';
+
     tableSummary.textContent = '';
     tableSummary.appendChild(document.createTextNode('Showing '));
     tableSummary.appendChild(el('strong', { className: 'tabular-nums', textContent: String(state.products.length) }));
     tableSummary.appendChild(document.createTextNode(' of '));
     tableSummary.appendChild(el('strong', { className: 'tabular-nums', textContent: String(total_count) }));
     tableSummary.appendChild(document.createTextNode(total_count === 1 ? ' product' : ' products'));
+  }
+
+  function renderCategoryChart() {
+    const breakdown = state.rummage.summary?.category_breakdown || [];
+    const activeCat = state.search.category.trim().toLowerCase();
+    clearCategoryChartBtn.classList.toggle('hidden', !activeCat);
+
+    categoryChartBar.textContent = '';
+    categoryChartLegend.textContent = '';
+
+    if (breakdown.length === 0) {
+      categoryChartLegend.appendChild(
+        el('span', { className: 'table-hint', textContent: 'No category breakdown for current filter.' }),
+      );
+      return;
+    }
+
+    const total = breakdown.reduce((acc, item) => acc + item.count, 0) || 1;
+    breakdown.forEach((item, idx) => {
+      const colorCls = `cat-color-${idx % 7}`;
+      const isMatch = activeCat && item.category_name.toLowerCase() === activeCat;
+      const isDimmed = Boolean(activeCat && !isMatch);
+      const pct = Math.round((item.count / total) * 100);
+
+      const segBtn = el('button', {
+        type: 'button',
+        className: `cat-bar-seg ${colorCls}${isDimmed ? ' is-dimmed' : ''}`,
+        title: `${item.category_name}: ${item.count} (${pct}%) — click to filter`,
+        'aria-label': `Filter by ${item.category_name} (${item.count} items)`,
+        onClick: () => {
+          state.search.category = isMatch ? '' : item.category_name;
+          searchCategorySelect.value = state.search.category;
+          state.page = 1;
+          fetchProducts();
+        },
+      });
+      segBtn.style.flex = String(item.count);
+      categoryChartBar.appendChild(segBtn);
+
+      categoryChartLegend.appendChild(
+        el('button', {
+          type: 'button',
+          className: `cat-legend-item${isMatch ? ' is-active' : ''}${isDimmed ? ' is-dimmed' : ''}`,
+          onClick: () => {
+            state.search.category = isMatch ? '' : item.category_name;
+            searchCategorySelect.value = state.search.category;
+            state.page = 1;
+            fetchProducts();
+          },
+        }, [
+          el('span', { className: `cat-swatch ${colorCls}`, 'aria-hidden': 'true' }),
+          el('span', { textContent: item.category_name }),
+          el('span', { className: 'cat-count mono', textContent: `· ${item.count} (${pct}%)` }),
+        ]),
+      );
+    });
   }
 
   function renderCategoryOptions() {
@@ -552,6 +841,24 @@
     }
   }
 
+  function currentSnapshotPayload(name) {
+    return {
+      ...(name ? { name } : {}),
+      search: { ...state.search },
+      rules: state.rules.map((r) => ({ ...r })),
+      logic: state.logic,
+      sortFields: state.sortFields.map((s) => ({ ...s })),
+      perPage: state.perPage,
+      lowStockThreshold: state.lowStockThreshold,
+      columns: state.columns.map((c) => ({ key: c.key, visible: c.visible })),
+    };
+  }
+
+  function buildShareUrl(viewObj) {
+    const token = encodeViewState(viewObj);
+    return `${window.location.origin}/products?view=${encodeURIComponent(token)}`;
+  }
+
   function renderSavedViews() {
     savedViewsList.textContent = '';
     savedViewsList.appendChild(el('span', { className: 'chips-label', textContent: 'Saved views:' }));
@@ -570,6 +877,17 @@
           style: 'background:transparent;border:0;padding:0;cursor:pointer;font-weight:500;',
           textContent: view.name,
           onClick: () => applySavedView(view),
+        }),
+        el('button', {
+          type: 'button',
+          className: 'saved-view-share',
+          title: `Copy shareable link for "${view.name}"`,
+          'aria-label': `Share view ${view.name}`,
+          textContent: 'Share',
+          onClick: (e) => {
+            e.stopPropagation();
+            copyText(buildShareUrl(view), `Share link for "${view.name}"`);
+          },
         }),
         el('button', {
           type: 'button',
@@ -598,6 +916,17 @@
     }
   }
 
+  function persistColumns() {
+    try {
+      localStorage.setItem(
+        COLUMNS_STORAGE_KEY,
+        JSON.stringify(state.columns.map((c) => ({ key: c.key, visible: c.visible }))),
+      );
+    } catch {
+      // ignore storage errors
+    }
+  }
+
   function applySavedView(view) {
     state.search = {
       name: view.search?.name || '',
@@ -611,6 +940,13 @@
     state.rulesOpen = state.rules.length > 0;
     state.sortFields = Array.isArray(view.sortFields) ? view.sortFields.map((s) => ({ ...s })) : [];
     state.perPage = view.perPage || 5;
+    if (view.lowStockThreshold !== undefined) {
+      state.lowStockThreshold = Number(view.lowStockThreshold) || 5;
+    }
+    if (Array.isArray(view.columns)) {
+      state.columns = normalizeColumns(view.columns);
+      persistColumns();
+    }
     state.page = 1;
 
     syncFilterInputs();
@@ -859,14 +1195,16 @@
     if (td.querySelector('input')) return;
     const originalDisplay = td.textContent;
     const isPrice = field === 'price';
+    const isStock = field === 'stock';
 
     const input = el('input', {
-      type: isPrice ? 'number' : 'text',
-      className: isPrice ? 'input mono inline-edit-input' : 'input inline-edit-input',
-      value: isPrice ? String(product.price) : product.name,
-      step: isPrice ? '0.01' : undefined,
-      min: isPrice ? '0' : undefined,
-      maxlength: isPrice ? undefined : 120,
+      type: isPrice || isStock ? 'number' : 'text',
+      className: isPrice || isStock ? 'input mono inline-edit-input' : 'input inline-edit-input',
+      value: isPrice ? String(product.price) : isStock ? String(product.stock) : product.name,
+      step: isPrice ? '0.01' : isStock ? '1' : undefined,
+      min: isPrice || isStock ? '0' : undefined,
+      max: isStock ? '1000000' : undefined,
+      maxlength: !isPrice && !isStock ? 120 : undefined,
       'aria-label': `Edit ${field} for ${product.name}`,
     });
 
@@ -890,19 +1228,28 @@
         cancel();
         return;
       }
-      if (!isPrice && !newVal) {
+      if (isStock && (newVal === '' || !Number.isInteger(Number(newVal)) || Number(newVal) < 0 || Number(newVal) > 1000000)) {
+        showToast('Enter a whole number stock between 0 and 1,000,000.', true);
+        cancel();
+        return;
+      }
+      if (!isPrice && !isStock && !newVal) {
         showToast('Product name cannot be empty.', true);
         cancel();
         return;
       }
-      if ((isPrice && Number(newVal) === product.price) || (!isPrice && newVal === product.name)) {
+      if (
+        (isPrice && Number(newVal) === product.price) ||
+        (isStock && Number(newVal) === product.stock) ||
+        (!isPrice && !isStock && newVal === product.name)
+      ) {
         cancel();
         return;
       }
 
       finished = true;
       try {
-        const body = isPrice ? { price: Number(newVal) } : { name: newVal };
+        const body = isPrice ? { price: Number(newVal) } : isStock ? { stock: Number(newVal) } : { name: newVal };
         const response = await fetch(`/api/products/${product.id}`, {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
@@ -912,8 +1259,9 @@
         if (!response.ok) {
           throw new Error(payload.error || 'Could not update product.');
         }
+        syncUndoMeta(payload);
         await fetchProducts();
-        showToast(`Updated ${field} for "${payload.data.name}".`);
+        showToast(`Updated ${field} for "${payload.data.name}".`, { undoable: true });
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Inline update failed.', true);
         td.textContent = originalDisplay;
@@ -934,7 +1282,252 @@
     input.addEventListener('blur', commit);
   }
 
+  async function duplicateProductRow(product) {
+    try {
+      const response = await fetch(`/api/products/${product.id}/duplicate`, { method: 'POST' });
+      const payload = await response.json();
+      if (!response.ok) throw new Error(payload.error || 'Could not duplicate product.');
+      syncUndoMeta(payload);
+      await refreshCategories();
+      await fetchProducts();
+      showToast(`Duplicated "${payload.data.name}".`, { undoable: true });
+    } catch (err) {
+      showError(err instanceof Error ? err.message : 'Could not duplicate product.');
+    }
+  }
+
+  function renderColumnsPopover() {
+    columnsPopover.classList.toggle('hidden', !state.columnsPopoverOpen);
+    columnsBtn.classList.toggle('is-active', state.columnsPopoverOpen);
+    columnsBtn.setAttribute('aria-expanded', String(state.columnsPopoverOpen));
+
+    columnsPopoverList.textContent = '';
+    state.columns.forEach((col, idx) => {
+      const checkbox = el('input', {
+        type: 'checkbox',
+        checked: col.visible,
+        disabled: col.locked,
+        onChange: () => {
+          col.visible = checkbox.checked;
+          persistColumns();
+          renderTableHeader();
+          renderTable();
+        },
+      });
+
+      const labelChildren = [checkbox, el('span', { textContent: col.label })];
+      if (col.locked) {
+        labelChildren.push(el('span', { className: 'col-pref-locked', textContent: '(Locked)' }));
+      }
+
+      const upBtn = el('button', {
+        type: 'button',
+        className: 'btn btn-ghost btn-sm',
+        disabled: idx === 0,
+        title: `Move ${col.label} left`,
+        'aria-label': `Move ${col.label} up`,
+        textContent: '↑',
+        onClick: () => {
+          if (idx === 0) return;
+          const swapped = state.columns[idx - 1];
+          state.columns[idx - 1] = col;
+          state.columns[idx] = swapped;
+          persistColumns();
+          renderColumnsPopover();
+          renderTableHeader();
+          renderTable();
+        },
+      });
+
+      const downBtn = el('button', {
+        type: 'button',
+        className: 'btn btn-ghost btn-sm',
+        disabled: idx === state.columns.length - 1,
+        title: `Move ${col.label} right`,
+        'aria-label': `Move ${col.label} down`,
+        textContent: '↓',
+        onClick: () => {
+          if (idx === state.columns.length - 1) return;
+          const swapped = state.columns[idx + 1];
+          state.columns[idx + 1] = col;
+          state.columns[idx] = swapped;
+          persistColumns();
+          renderColumnsPopover();
+          renderTableHeader();
+          renderTable();
+        },
+      });
+
+      columnsPopoverList.appendChild(
+        el('div', { className: 'col-pref-row' }, [
+          el('label', { className: 'col-pref-label' }, labelChildren),
+          el('div', { className: 'col-pref-move' }, [upBtn, downBtn]),
+        ]),
+      );
+    });
+  }
+
+  function renderTableHeader() {
+    const visibleCols = state.columns.filter((c) => c.visible);
+    productsThead.textContent = '';
+
+    const newSelectAll = el('input', {
+      type: 'checkbox',
+      className: 'row-check',
+      id: 'selectAllCheckbox',
+      'aria-label': 'Select all visible products',
+      onChange: () => {
+        if (newSelectAll.checked) {
+          state.products.forEach((p) => state.selectedIds.add(p.id));
+        } else {
+          state.products.forEach((p) => state.selectedIds.delete(p.id));
+        }
+        renderTable();
+      },
+    });
+    selectAllCheckbox = newSelectAll;
+
+    const cells = [el('th', { className: 'col-check' }, [newSelectAll])];
+
+    for (const col of visibleCols) {
+      if (col.sortField) {
+        const sortBtn = el('button', {
+          type: 'button',
+          className: 'sort-btn',
+          dataset: {
+            sortField: col.sortField,
+            ...(col.sortAssoc ? { sortAssoc: col.sortAssoc } : {}),
+            ...(col.sortCi ? { sortCi: 'true' } : {}),
+          },
+          onClick: (e) => {
+            handleSortClick(col.sortField, col.sortAssoc || '', Boolean(col.sortCi), e.shiftKey);
+          },
+        }, [
+          document.createTextNode(`${col.label} `),
+          el('span', { className: 'sort-indicator', dataset: { sortIndicator: col.sortField }, textContent: '↕' }),
+        ]);
+        cells.push(el('th', { className: col.className === 'product-name' ? undefined : col.className }, [sortBtn]));
+      } else {
+        cells.push(el('th', { className: col.className, textContent: col.label }));
+      }
+    }
+
+    productsThead.appendChild(el('tr', null, cells));
+    renderSortHeaders();
+  }
+
+  function renderCellForColumn(col, product) {
+    switch (col.key) {
+      case 'id':
+        return el('td', { className: 'col-id mono', textContent: `#${product.id}` });
+      case 'sku':
+        return el('td', { className: 'col-sku mono', textContent: product.sku });
+      case 'name': {
+        const nameSpan = el('span', {
+          className: 'editable-cell',
+          title: 'Double-click to edit name inline',
+          textContent: product.name,
+        });
+        const nameTd = el('td', { className: 'product-name' }, [nameSpan]);
+        nameTd.addEventListener('dblclick', () => startInlineEdit(nameTd, product, 'name'));
+        return nameTd;
+      }
+      case 'price': {
+        const priceSpan = el('span', {
+          className: 'editable-cell',
+          title: 'Double-click to edit price inline',
+          textContent: formatPrice(product.price),
+        });
+        const priceTd = el('td', { className: 'col-price mono' }, [priceSpan]);
+        priceTd.addEventListener('dblclick', () => startInlineEdit(priceTd, product, 'price'));
+        return priceTd;
+      }
+      case 'stock': {
+        const stockLevelClass =
+          product.stock === 0 ? ' stock-zero' : product.stock <= state.lowStockThreshold ? ' stock-low' : '';
+        const stockSpan = el('span', {
+          className: `editable-cell${stockLevelClass}`,
+          title: 'Double-click to edit stock inline',
+          textContent: String(product.stock),
+        });
+        const stockTd = el('td', { className: 'col-stock mono' }, [stockSpan]);
+        stockTd.addEventListener('dblclick', () => startInlineEdit(stockTd, product, 'stock'));
+        return stockTd;
+      }
+      case 'status': {
+        const statusSelect = el('select', {
+          className: `inline-status-select status-${product.status}`,
+          'aria-label': `Status for ${product.name}`,
+          onChange: async () => {
+            const nextStatus = statusSelect.value;
+            try {
+              const response = await fetch(`/api/products/${product.id}`, {
+                method: 'PATCH',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ status: nextStatus }),
+              });
+              const payload = await response.json();
+              if (!response.ok) throw new Error(payload.error || 'Could not update status.');
+              syncUndoMeta(payload);
+              await fetchProducts();
+              showToast(`Set "${payload.data.name}" to ${nextStatus}.`, { undoable: true });
+            } catch (err) {
+              showToast(err instanceof Error ? err.message : 'Status update failed.', true);
+              renderTable();
+            }
+          },
+        }, [
+          el('option', { value: 'active', textContent: 'active' }),
+          el('option', { value: 'draft', textContent: 'draft' }),
+          el('option', { value: 'archived', textContent: 'archived' }),
+        ]);
+        statusSelect.value = product.status;
+        return el('td', { className: 'col-status' }, [statusSelect]);
+      }
+      case 'category':
+        return el('td', {
+          className: 'col-category category-text',
+          textContent: product.category ? product.category.category_name : '—',
+        });
+      case 'actions':
+      default:
+        return el('td', { className: 'col-actions' }, [
+          el('div', { className: 'row-actions' }, [
+            el('button', {
+              type: 'button',
+              className: 'btn btn-ghost btn-sm',
+              textContent: 'Details',
+              'aria-label': `Details for ${product.name}`,
+              onClick: () => openDetailDrawer(product),
+            }),
+            el('button', {
+              type: 'button',
+              className: 'btn btn-ghost btn-sm',
+              textContent: 'Edit',
+              'aria-label': `Edit ${product.name}`,
+              onClick: () => openProductModal(product),
+            }),
+            el('button', {
+              type: 'button',
+              className: 'btn btn-ghost btn-sm',
+              textContent: 'Copy',
+              'aria-label': `Duplicate ${product.name}`,
+              onClick: () => duplicateProductRow(product),
+            }),
+            el('button', {
+              type: 'button',
+              className: 'btn btn-danger-ghost btn-sm',
+              textContent: 'Delete',
+              'aria-label': `Delete ${product.name}`,
+              onClick: () => openSingleDeleteModal(product),
+            }),
+          ]),
+        ]);
+    }
+  }
+
   function renderTable() {
+    const visibleCols = state.columns.filter((c) => c.visible);
     productsTbody.textContent = '';
 
     if (state.products.length === 0) {
@@ -961,7 +1554,7 @@
 
       productsTbody.appendChild(
         el('tr', null, [
-          el('td', { colSpan: 9, className: 'empty-cell' }, [
+          el('td', { colSpan: 1 + visibleCols.length, className: 'empty-cell' }, [
             el('div', { className: 'empty-state' }, [
               el('h3', {
                 className: 'empty-title',
@@ -984,24 +1577,6 @@
 
     for (const product of state.products) {
       const isSelected = state.selectedIds.has(product.id);
-      const stockClass = product.stock === 0 ? 'col-stock mono stock-zero' : product.stock <= 5 ? 'col-stock mono stock-low' : 'col-stock mono';
-
-      const nameSpan = el('span', {
-        className: 'editable-cell',
-        title: 'Double-click to edit name inline',
-        textContent: product.name,
-      });
-      const nameTd = el('td', { className: 'product-name' }, [nameSpan]);
-      nameTd.addEventListener('dblclick', () => startInlineEdit(nameTd, product, 'name'));
-
-      const priceSpan = el('span', {
-        className: 'editable-cell',
-        title: 'Double-click to edit price inline',
-        textContent: formatPrice(product.price),
-      });
-      const priceTd = el('td', { className: 'col-price mono' }, [priceSpan]);
-      priceTd.addEventListener('dblclick', () => startInlineEdit(priceTd, product, 'price'));
-
       const checkbox = el('input', {
         type: 'checkbox',
         className: 'row-check',
@@ -1015,43 +1590,12 @@
         },
       });
 
-      const tr = el('tr', { className: isSelected ? 'is-selected' : '', dataset: { productId: product.id } }, [
-        el('td', { className: 'col-check' }, [checkbox]),
-        el('td', { className: 'col-id mono', textContent: `#${product.id}` }),
-        el('td', { className: 'col-sku mono', textContent: product.sku }),
-        nameTd,
-        priceTd,
-        el('td', { className: stockClass, textContent: String(product.stock) }),
-        el('td', { className: 'col-status' }, [
-          el('span', { className: `status-label status-${product.status}`, textContent: product.status }),
-        ]),
-        el('td', {
-          className: 'col-category category-text',
-          textContent: product.category ? product.category.category_name : '—',
-        }),
-        el('td', { className: 'col-actions' }, [
-          el('div', { className: 'row-actions' }, [
-            el('button', {
-              type: 'button',
-              className: 'btn btn-ghost btn-sm',
-              textContent: 'Details',
-              onClick: () => openDetailDrawer(product),
-            }),
-            el('button', {
-              type: 'button',
-              className: 'btn btn-ghost btn-sm',
-              textContent: 'Edit',
-              onClick: () => openProductModal(product),
-            }),
-            el('button', {
-              type: 'button',
-              className: 'btn btn-danger-ghost btn-sm',
-              textContent: 'Delete',
-              onClick: () => openSingleDeleteModal(product),
-            }),
-          ]),
-        ]),
-      ]);
+      const cells = [el('td', { className: 'col-check' }, [checkbox])];
+      for (const col of visibleCols) {
+        cells.push(renderCellForColumn(col, product));
+      }
+
+      const tr = el('tr', { className: isSelected ? 'is-selected' : '', dataset: { productId: product.id } }, cells);
       productsTbody.appendChild(tr);
     }
 
@@ -1117,12 +1661,105 @@
     inspectorApiUrl.textContent = apiPath;
     inspectorCurl.textContent = `curl -s "${fullUrl}"`;
 
-    if (state.inspectorTab === 'elixir') {
+    const isRunner = state.inspectorTab === 'runner';
+    runnerControls.classList.toggle('hidden', !isRunner);
+    const method = runnerMethodSelect.value;
+    runnerBodyWrap.classList.toggle('hidden', method !== 'POST' && method !== 'PATCH' && method !== 'PUT');
+
+    runnerStatusText.textContent = state.runnerResult.statusText;
+    runnerStatusText.className = state.runnerResult.ok ? 'mono runner-status-ok' : 'mono runner-status-err';
+    runnerLatencyText.textContent = state.runnerResult.latencyText;
+
+    if (isRunner) {
+      inspectorJson.textContent =
+        state.runnerResult.payloadText || '// Click "Send" to run a live same-origin /api/... request.';
+    } else if (state.inspectorTab === 'elixir') {
       inspectorJson.textContent = state.elixirSnippet || '# Loading Elixir snippet...';
     } else if (state.inspectorTab === 'response') {
       inspectorJson.textContent = JSON.stringify(state.lastApiResponse, null, 2);
     } else {
       inspectorJson.textContent = JSON.stringify(state.rummage.params, null, 2);
+    }
+  }
+
+  async function executeApiRunner() {
+    const method = runnerMethodSelect.value;
+    const rawPath = runnerPathInput.value.trim();
+    if (!rawPath.startsWith('/api/') || rawPath.startsWith('//')) {
+      state.runnerResult = {
+        statusText: 'Path must start with /api/ (same-origin only)',
+        latencyText: '',
+        ok: false,
+        payloadText: JSON.stringify({ error: 'Only relative /api/... paths are allowed in the API Runner.' }, null, 2),
+      };
+      renderInspector();
+      return;
+    }
+
+    const fetchOpts = {
+      method,
+      headers: { Accept: 'application/json' },
+    };
+
+    if (method === 'POST' || method === 'PATCH' || method === 'PUT') {
+      const rawBody = runnerBodyInput.value.trim();
+      if (rawBody) {
+        try {
+          JSON.parse(rawBody);
+        } catch {
+          state.runnerResult = {
+            statusText: 'Invalid JSON request body',
+            latencyText: '',
+            ok: false,
+            payloadText: JSON.stringify({ error: 'Request body must be valid JSON.' }, null, 2),
+          };
+          renderInspector();
+          return;
+        }
+        fetchOpts.headers['Content-Type'] = 'application/json';
+        fetchOpts.body = rawBody;
+      }
+    }
+
+    runnerSendBtn.disabled = true;
+    const startedAt = performance.now();
+    try {
+      const response = await fetch(rawPath, fetchOpts);
+      const elapsedMs = Math.round((performance.now() - startedAt) * 10) / 10;
+      const text = await response.text();
+      let formatted = text;
+      let parsed = null;
+      try {
+        parsed = JSON.parse(text);
+        formatted = JSON.stringify(parsed, null, 2);
+      } catch {
+        // non-JSON response (e.g. CSV export)
+      }
+
+      state.runnerResult = {
+        statusText: `HTTP ${response.status} ${response.statusText || (response.ok ? 'OK' : 'Error')}`,
+        latencyText: `${elapsedMs} ms`,
+        ok: response.ok,
+        payloadText: formatted,
+      };
+      renderInspector();
+
+      if (response.ok && method !== 'GET') {
+        if (parsed) syncUndoMeta(parsed);
+        await refreshCategories();
+        await fetchProducts();
+      }
+    } catch (err) {
+      const elapsedMs = Math.round((performance.now() - startedAt) * 10) / 10;
+      state.runnerResult = {
+        statusText: 'Network error',
+        latencyText: `${elapsedMs} ms`,
+        ok: false,
+        payloadText: JSON.stringify({ error: err instanceof Error ? err.message : 'Request failed.' }, null, 2),
+      };
+      renderInspector();
+    } finally {
+      runnerSendBtn.disabled = false;
     }
   }
 
@@ -1133,7 +1770,7 @@
     drawerSpecs.textContent = '';
     const specs = [
       ['Price', formatPrice(product.price), 'detail-value mono'],
-      ['Stock', `${product.stock} units`, product.stock === 0 ? 'detail-value mono stock-zero' : product.stock <= 5 ? 'detail-value mono stock-low' : 'detail-value mono'],
+      ['Stock', `${product.stock} units`, product.stock === 0 ? 'detail-value mono stock-zero' : product.stock <= state.lowStockThreshold ? 'detail-value mono stock-low' : 'detail-value mono'],
       ['Status', product.status, `detail-value status-label status-${product.status}`],
       ['Category', product.category ? product.category.category_name : '—', 'detail-value'],
       ['Created', formatTime(product.inserted_at), 'detail-value'],
@@ -1194,14 +1831,17 @@
 
   function renderAll() {
     renderMetaAndSummary();
+    renderCategoryChart();
     renderCategoryOptions();
     renderSavedViews();
     renderRulesBuilder();
-    renderSortHeaders();
+    renderColumnsPopover();
+    renderTableHeader();
     renderActiveChips();
     renderTable();
     renderPagination();
     renderInspector();
+    syncUndoMeta();
   }
 
   function clearAllFiltersAndSorts() {
@@ -1380,7 +2020,7 @@
             if (wasFiltered) state.search.category = payload.data.category_name;
             await refreshCategories();
             await fetchProducts();
-            showToast(`Renamed category to "${payload.data.category_name}".`);
+            showToast(`Renamed category to "${payload.data.category_name}".`, { undoable: true });
           } catch {
             categoryModalError.textContent = 'Network error while renaming category.';
           }
@@ -1447,8 +2087,9 @@
                       categoryModalError.textContent = payload.error || 'Could not delete category.';
                       return;
                     }
+                    syncUndoMeta(payload);
                     await refreshCategories();
-                    showToast(`Deleted category "${cat.category_name}".`);
+                    showToast(`Deleted category "${cat.category_name}".`, { undoable: true });
                   } catch {
                     categoryModalError.textContent = 'Network error while deleting category.';
                   }
@@ -1546,14 +2187,69 @@
 
   clearFiltersBtn.addEventListener('click', clearAllFiltersAndSorts);
   errorDismissBtn.addEventListener('click', clearError);
+  undoBtn.addEventListener('click', performUndo);
 
-  selectAllCheckbox.addEventListener('change', () => {
-    if (selectAllCheckbox.checked) {
-      state.products.forEach((p) => state.selectedIds.add(p.id));
+  let thresholdTimer = null;
+  lowStockThresholdInput.addEventListener('input', () => {
+    const raw = lowStockThresholdInput.value.trim();
+    const num = Number(raw);
+    if (!Number.isFinite(num) || num < 0) return;
+    state.lowStockThreshold = Math.min(Math.floor(num), 1000);
+    clearTimeout(thresholdTimer);
+    thresholdTimer = setTimeout(() => {
+      fetchProducts();
+    }, 180);
+  });
+
+  summaryLowStockBtn.addEventListener('click', () => {
+    const targetTerm = String(state.lowStockThreshold);
+    const existingIdx = state.rules.findIndex(
+      (r) => r.field === 'stock' && r.search_type === 'lteq' && String(r.search_term) === targetTerm,
+    );
+    if (existingIdx !== -1 && state.rules.length === 1) {
+      state.rules = [];
+      state.rulesOpen = false;
     } else {
-      state.products.forEach((p) => state.selectedIds.delete(p.id));
+      state.logic = 'and';
+      state.rules = [{ field: 'stock', search_type: 'lteq', search_term: targetTerm }];
+      state.rulesOpen = true;
     }
+    state.page = 1;
+    renderRulesBuilder();
+    fetchProducts();
+  });
+
+  clearCategoryChartBtn.addEventListener('click', () => {
+    state.search.category = '';
+    searchCategorySelect.value = '';
+    state.page = 1;
+    fetchProducts();
+  });
+
+  columnsBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    state.columnsPopoverOpen = !state.columnsPopoverOpen;
+    renderColumnsPopover();
+  });
+
+  resetColumnsBtn.addEventListener('click', () => {
+    state.columns = normalizeColumns(null);
+    persistColumns();
+    renderColumnsPopover();
+    renderTableHeader();
     renderTable();
+    showToast('Column layout reset to default.');
+  });
+
+  document.addEventListener('click', (e) => {
+    if (
+      state.columnsPopoverOpen &&
+      !columnsPopover.contains(e.target) &&
+      e.target !== columnsBtn
+    ) {
+      state.columnsPopoverOpen = false;
+      renderColumnsPopover();
+    }
   });
 
   bulkClearBtn.addEventListener('click', () => {
@@ -1576,9 +2272,10 @@
       const payload = await response.json();
       if (!response.ok) throw new Error(payload.error || 'Could not move products.');
       state.selectedIds.clear();
+      syncUndoMeta(payload);
       await refreshCategories();
       await fetchProducts();
-      showToast(`Moved ${payload.updated_count} products.`);
+      showToast(`Moved ${payload.updated_count} products.`, { undoable: true });
     } catch (err) {
       showError(err instanceof Error ? err.message : 'Bulk reassign failed.');
     } finally {
@@ -1586,15 +2283,29 @@
     }
   });
 
-  document.querySelectorAll('[data-sort-field]').forEach((btn) => {
-    btn.addEventListener('click', (e) => {
-      handleSortClick(
-        btn.dataset.sortField,
-        btn.dataset.sortAssoc || '',
-        btn.dataset.sortCi === 'true',
-        e.shiftKey,
-      );
-    });
+  bulkStatusBtn.addEventListener('click', async () => {
+    const ids = Array.from(state.selectedIds);
+    const status = bulkStatusSelect.value;
+    if (ids.length === 0 || !status) return;
+
+    bulkStatusBtn.disabled = true;
+    try {
+      const response = await fetch('/api/products/bulk-status', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids, status }),
+      });
+      const payload = await response.json();
+      if (!response.ok) throw new Error(payload.error || 'Could not update statuses.');
+      state.selectedIds.clear();
+      syncUndoMeta(payload);
+      await fetchProducts();
+      showToast(`Set ${payload.updated_count} products to ${status}.`, { undoable: true });
+    } catch (err) {
+      showError(err instanceof Error ? err.message : 'Bulk status update failed.');
+    } finally {
+      bulkStatusBtn.disabled = false;
+    }
   });
 
   perPageGroup.querySelectorAll('button[data-per-page]').forEach((btn) => {
@@ -1643,6 +2354,21 @@
       });
       renderInspector();
     });
+  });
+
+  runnerMethodSelect.addEventListener('change', renderInspector);
+  runnerFillCurrentBtn.addEventListener('click', () => {
+    const qs = getQueryString();
+    runnerMethodSelect.value = 'GET';
+    runnerPathInput.value = qs ? `/api/products?${qs}` : '/api/products';
+    renderInspector();
+  });
+  runnerSendBtn.addEventListener('click', executeApiRunner);
+  runnerPathInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      executeApiRunner();
+    }
   });
 
   document.getElementById('copyUrlBtn').addEventListener('click', () => {
@@ -1728,15 +2454,21 @@
         summaryParts.push(`${payload.error_count} row${payload.error_count === 1 ? '' : 's'} skipped (${payload.errors.map((err) => `Row ${err.row}: ${err.error}`).join('; ')}).`);
       }
       importResultBox.textContent = summaryParts.join(' ');
+      syncUndoMeta(payload);
       await refreshCategories();
       await fetchProducts();
-      showToast(`Imported ${payload.created_count} products.`);
+      showToast(`Imported ${payload.created_count} products.`, { undoable: true });
     } catch {
       importResultBox.classList.remove('hidden');
       importResultBox.textContent = 'Network error during import.';
     } finally {
       importSubmitBtn.disabled = false;
     }
+  });
+
+  shareViewBtn.addEventListener('click', () => {
+    const url = buildShareUrl(currentSnapshotPayload());
+    copyText(url, 'Shareable view link');
   });
 
   saveViewBtn.addEventListener('click', () => {
@@ -1755,12 +2487,7 @@
     }
     state.savedViews.unshift({
       id: `v-${Date.now()}`,
-      name,
-      search: { ...state.search },
-      rules: state.rules.map((r) => ({ ...r })),
-      logic: state.logic,
-      sortFields: state.sortFields.map((s) => ({ ...s })),
-      perPage: state.perPage,
+      ...currentSnapshotPayload(name),
     });
     state.savedViews = state.savedViews.slice(0, 12);
     persistSavedViews();
@@ -1798,12 +2525,14 @@
   document.getElementById('resetDemoBtn').addEventListener('click', async () => {
     try {
       const response = await fetch('/api/reset', { method: 'POST' });
-      if (!response.ok) throw new Error('Failed to reset demo data.');
+      const payload = await response.json();
+      if (!response.ok) throw new Error(payload.error || 'Failed to reset demo data.');
       state.selectedIds.clear();
+      syncUndoMeta(payload);
       closeDetailDrawer();
       await refreshCategories();
       clearAllFiltersAndSorts();
-      showToast('Demo catalog restored to default items.');
+      showToast('Demo catalog restored to default items.', { undoable: true });
     } catch (err) {
       showError(err instanceof Error ? err.message : 'Could not reset demo data.');
     }
@@ -1864,9 +2593,10 @@
       }
 
       productModal.close();
+      syncUndoMeta(result);
       await refreshCategories();
       await fetchProducts();
-      showToast(id ? `Updated "${result.data.name}".` : `Created "${result.data.name}".`);
+      showToast(id ? `Updated "${result.data.name}".` : `Created "${result.data.name}".`, { undoable: true });
     } catch {
       productNameError.textContent = 'Network error while saving product.';
     } finally {
@@ -1891,10 +2621,11 @@
         if (state.activeDrawerProduct && mode.ids.includes(state.activeDrawerProduct.id)) {
           closeDetailDrawer();
         }
+        syncUndoMeta(result);
         deleteModal.close();
         await refreshCategories();
         await fetchProducts();
-        showToast(`Deleted ${result.deleted_count} products.`);
+        showToast(`Deleted ${result.deleted_count} products.`, { undoable: true });
       } else {
         const response = await fetch(`/api/products/${mode.id}`, { method: 'DELETE' });
         const result = await response.json();
@@ -1903,10 +2634,11 @@
         if (state.activeDrawerProduct && state.activeDrawerProduct.id === mode.id) {
           closeDetailDrawer();
         }
+        syncUndoMeta(result);
         deleteModal.close();
         await refreshCategories();
         await fetchProducts();
-        showToast(`Deleted "${result.data.name}".`);
+        showToast(`Deleted "${result.data.name}".`, { undoable: true });
       }
       state.pendingDeleteMode = null;
     } catch (err) {
@@ -1937,8 +2669,9 @@
         return;
       }
       newCategoryNameInput.value = '';
+      syncUndoMeta(result);
       await refreshCategories();
-      showToast(`Added category "${result.data.category_name}".`);
+      showToast(`Added category "${result.data.category_name}".`, { undoable: true });
     } catch {
       categoryModalError.textContent = 'Network error while adding category.';
     }
@@ -1946,9 +2679,16 @@
 
   // Global keyboard shortcuts (ignored when focused in form controls)
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && !detailDrawer.classList.contains('hidden')) {
-      closeDetailDrawer();
-      return;
+    if (e.key === 'Escape') {
+      if (state.columnsPopoverOpen) {
+        state.columnsPopoverOpen = false;
+        renderColumnsPopover();
+        return;
+      }
+      if (!detailDrawer.classList.contains('hidden')) {
+        closeDetailDrawer();
+        return;
+      }
     }
 
     const tag = (document.activeElement && document.activeElement.tagName || '').toLowerCase();
@@ -1965,6 +2705,9 @@
     } else if (e.key === 'n') {
       e.preventDefault();
       openProductModal(null);
+    } else if (e.key === 'u') {
+      e.preventDefault();
+      if (state.undoCount > 0) performUndo();
     } else if (e.key === 'i') {
       e.preventDefault();
       toggleInspector();
@@ -1985,5 +2728,11 @@
   });
 
   syncThemeIcons();
+  syncFilterInputs();
   renderAll();
+  if (state.pendingShareHydrate) {
+    state.pendingShareHydrate = false;
+    persistColumns();
+    fetchProducts({ skipUrlSync: true });
+  }
 })();

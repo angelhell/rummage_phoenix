@@ -13,14 +13,21 @@ import {
   ModelError,
   bulkDeleteProducts,
   bulkReassignCategory,
+  bulkUpdateStatus,
   createCategory,
   createProduct,
   deleteCategory,
   deleteProduct,
+  duplicateProduct,
   getAllCategoriesWithCounts,
   getAllProducts,
+  getLastUndoLabel,
+  getProductById,
+  getUndoCount,
   importProducts,
   resetStore,
+  resetStoreWithUndo,
+  undoLastAction,
   updateCategory,
   updateProduct,
 } from '../rummage/models.js';
@@ -239,4 +246,54 @@ test('View helpers generate expected Bootstrap HTML markup', () => {
   });
   assert.match(formHtml, /class="form-inline"/);
   assert.match(formHtml, /name="rummage\[search\]\[name\]\[search_term\]"/);
+});
+
+test('rummageEcto computes configurable low-stock alerts and category breakdown', () => {
+  resetStore();
+  const { rummage } = rummageEcto(getAllProducts(), formatRummageParams({}), { lowStockThreshold: 10 });
+  assert.equal(rummage.summary.low_stock_threshold, 10);
+  assert.ok(rummage.summary.low_stock_count >= 3);
+  assert.ok(rummage.summary.out_of_stock_count >= 1);
+  assert.ok(rummage.summary.category_breakdown.length >= 5);
+  const sumCounts = rummage.summary.category_breakdown.reduce((acc, c) => acc + c.count, 0);
+  assert.equal(sumCounts, rummage.summary.count);
+});
+
+test('Models support duplicateProduct, bulkUpdateStatus, and undoLastAction stack', () => {
+  resetStore();
+  const initialCount = getAllProducts().length;
+  assert.equal(getUndoCount(), 0);
+
+  const dup = duplicateProduct(1);
+  assert.match(dup.name, /\(Copy\)$/);
+  assert.equal(getAllProducts().length, initialCount + 1);
+  assert.equal(getUndoCount(), 1);
+  assert.match(getLastUndoLabel() || '', /Duplicate/);
+
+  const updated = bulkUpdateStatus([1, 2], 'archived');
+  assert.equal(updated.length, 2);
+  assert.ok(updated.every((p) => p.status === 'archived'));
+  assert.equal(getUndoCount(), 2);
+
+  // Undo bulk status update
+  const undoStatus = undoLastAction();
+  assert.equal(undoStatus.undone, true);
+  assert.equal(getProductById(1)?.status, 'active');
+
+  // Undo duplicate
+  const undoDup = undoLastAction();
+  assert.equal(undoDup.undone, true);
+  assert.equal(getAllProducts().length, initialCount);
+  assert.equal(getUndoCount(), 0);
+
+  // Reset with undo restores deleted item when undone
+  deleteProduct(1);
+  assert.equal(getAllProducts().length, initialCount - 1);
+  resetStoreWithUndo();
+  assert.equal(getAllProducts().length, initialCount);
+  const undoReset = undoLastAction();
+  assert.equal(undoReset.undone, true);
+  assert.equal(getAllProducts().length, initialCount - 1);
+
+  resetStore();
 });

@@ -64,8 +64,18 @@ export class ModelError extends Error {
   }
 }
 
+interface StoreSnapshot {
+  label: string;
+  categories: Category[];
+  products: Product[];
+  nextCategoryId: number;
+  nextProductId: number;
+  historySeq: number;
+}
+
 const VALID_STATUSES = new Set<ProductStatus>(['active', 'draft', 'archived']);
 const INITIAL_TIMESTAMP = '2026-01-15T10:00:00.000Z';
+const MAX_UNDO_HISTORY = 30;
 
 const SEED_CATEGORIES: Category[] = [
   { id: 1, category_name: 'Electronics', inserted_at: INITIAL_TIMESTAMP, updated_at: INITIAL_TIMESTAMP },
@@ -105,6 +115,7 @@ let nextCategoryId = 1;
 let nextProductId = 1;
 let historySeq = 1;
 let categoryMap = new Map<number, Category>();
+let undoStack: StoreSnapshot[] = [];
 
 function makeHistoryEntry(
   action: ProductHistoryEntry['action'],
@@ -133,7 +144,53 @@ function hydrateProduct(raw: Product): Product {
   };
 }
 
-export function resetStore(): void {
+function captureSnapshot(label: string): StoreSnapshot {
+  return {
+    label,
+    categories: categories.map((c) => ({ ...c })),
+    products: products.map((p) => hydrateProduct(p)),
+    nextCategoryId,
+    nextProductId,
+    historySeq,
+  };
+}
+
+function pushUndo(label: string): void {
+  undoStack.push(captureSnapshot(label));
+  if (undoStack.length > MAX_UNDO_HISTORY) {
+    undoStack.shift();
+  }
+}
+
+export function getUndoCount(): number {
+  return undoStack.length;
+}
+
+export function getLastUndoLabel(): string | null {
+  return undoStack.length > 0 ? undoStack[undoStack.length - 1].label : null;
+}
+
+export function undoLastAction(): { undone: boolean; label: string | null; remaining: number } {
+  const snapshot = undoStack.pop();
+  if (!snapshot) {
+    return { undone: false, label: null, remaining: 0 };
+  }
+
+  categories = snapshot.categories.map((c) => ({ ...c }));
+  categoryMap = new Map(categories.map((c) => [c.id, c]));
+  products = snapshot.products.map((p) => hydrateProduct(p));
+  nextCategoryId = snapshot.nextCategoryId;
+  nextProductId = snapshot.nextProductId;
+  historySeq = snapshot.historySeq;
+
+  return {
+    undone: true,
+    label: snapshot.label,
+    remaining: undoStack.length,
+  };
+}
+
+function seedInitialData(): void {
   historySeq = 1;
   categories = SEED_CATEGORIES.map((c) => ({ ...c }));
   categoryMap = new Map(categories.map((c) => [c.id, c]));
@@ -148,6 +205,16 @@ export function resetStore(): void {
   });
   nextCategoryId = Math.max(...categories.map((c) => c.id), 0) + 1;
   nextProductId = Math.max(...products.map((p) => p.id), 0) + 1;
+}
+
+export function resetStore(): void {
+  undoStack = [];
+  seedInitialData();
+}
+
+export function resetStoreWithUndo(): void {
+  pushUndo('Reset demo catalog');
+  seedInitialData();
 }
 
 resetStore();
@@ -203,6 +270,7 @@ function validateCategoryName(value: unknown, excludeId?: number): string {
 
 export function createCategory(input: CategoryInput): Category {
   const categoryName = validateCategoryName(input.category_name);
+  pushUndo(`Add category "${categoryName}"`);
   const now = new Date().toISOString();
   const created: Category = {
     id: nextCategoryId++,
@@ -222,6 +290,7 @@ export function updateCategory(id: number, input: CategoryInput): Category {
   }
   const previousName = existing.category_name;
   const categoryName = validateCategoryName(input.category_name, id);
+  pushUndo(`Rename category "${previousName}"`);
   const now = new Date().toISOString();
   existing.category_name = categoryName;
   existing.updated_at = now;
@@ -253,6 +322,7 @@ export function deleteCategory(id: number): Category {
       409,
     );
   }
+  pushUndo(`Delete category "${categories[index].category_name}"`);
   const [removed] = categories.splice(index, 1);
   categoryMap.delete(id);
   return { ...removed };
@@ -287,6 +357,13 @@ function resolveCategoryId(input: ProductInput): number {
   }
 
   throw new ModelError('Please select a valid category.', 400, 'category_id');
+}
+
+export function validateStatus(value: unknown): ProductStatus {
+  if (typeof value !== 'string' || !VALID_STATUSES.has(value.trim().toLowerCase() as ProductStatus)) {
+    throw new ModelError('Status must be active, draft, or archived.', 400, 'status');
+  }
+  return value.trim().toLowerCase() as ProductStatus;
 }
 
 function validateProductInput(
@@ -345,23 +422,21 @@ function validateProductInput(
 
   let status: ProductStatus = 'active';
   if (input.status !== undefined && input.status !== null && String(input.status).trim() !== '') {
-    const candidate = String(input.status).trim().toLowerCase() as ProductStatus;
-    if (!VALID_STATUSES.has(candidate)) {
-      throw new ModelError('Status must be active, draft, or archived.', 400, 'status');
-    }
-    status = candidate;
+    status = validateStatus(String(input.status));
   }
 
   return { sku, name, price, stock, status, category_id };
 }
 
-export function createProduct(input: ProductInput, action: 'created' | 'imported' = 'created'): Product {
-  const validated = validateProductInput(input, nextProductId);
+function insertValidatedProduct(
+  validated: { sku: string; name: string; price: number; stock: number; status: ProductStatus; category_id: number },
+  hasCustomSku: boolean,
+  action: 'created' | 'imported',
+  customSummary?: string,
+): Product {
   const now = new Date().toISOString();
   const id = nextProductId++;
-  const sku = input.sku !== undefined && String(input.sku).trim() !== ''
-    ? validated.sku
-    : generateSku(validated.category_id, id);
+  const sku = hasCustomSku ? validated.sku : generateSku(validated.category_id, id);
 
   const created: Product = {
     id,
@@ -372,9 +447,10 @@ export function createProduct(input: ProductInput, action: 'created' | 'imported
     history: [
       makeHistoryEntry(
         action,
-        action === 'imported'
-          ? `Imported ${validated.name} ($${validated.price.toFixed(2)})`
-          : `Created ${validated.name} ($${validated.price.toFixed(2)})`,
+        customSummary ??
+          (action === 'imported'
+            ? `Imported ${validated.name} ($${validated.price.toFixed(2)})`
+            : `Created ${validated.name} ($${validated.price.toFixed(2)})`),
         undefined,
         now,
       ),
@@ -382,6 +458,38 @@ export function createProduct(input: ProductInput, action: 'created' | 'imported
   };
   products.push(hydrateProduct(created));
   return hydrateProduct(created);
+}
+
+export function createProduct(input: ProductInput, action: 'created' | 'imported' = 'created'): Product {
+  const validated = validateProductInput(input, nextProductId);
+  pushUndo(`Create "${validated.name}"`);
+  const hasCustomSku = input.sku !== undefined && input.sku !== null && String(input.sku).trim() !== '';
+  return insertValidatedProduct(validated, hasCustomSku, action);
+}
+
+export function duplicateProduct(id: number): Product {
+  const existing = products.find((p) => p.id === id);
+  if (!existing) {
+    throw new ModelError('Product not found.', 404);
+  }
+  const copyName = `${existing.name} (Copy)`.slice(0, 120);
+  const validated = validateProductInput(
+    {
+      name: copyName,
+      price: existing.price,
+      stock: existing.stock,
+      status: existing.status,
+      category_id: existing.category_id,
+    },
+    nextProductId,
+  );
+  pushUndo(`Duplicate "${existing.name}"`);
+  return insertValidatedProduct(
+    validated,
+    false,
+    'created',
+    `Duplicated from #${existing.id} (${existing.sku})`,
+  );
 }
 
 export function updateProduct(id: number, input: ProductInput): Product {
@@ -415,20 +523,17 @@ export function updateProduct(id: number, input: ProductInput): Product {
     };
   }
 
-  const now = new Date().toISOString();
   const changedKeys = Object.keys(changes);
-  const history =
-    changedKeys.length > 0
-      ? [
-          makeHistoryEntry(
-            'updated',
-            `Updated ${changedKeys.join(', ')}`,
-            changes,
-            now,
-          ),
-          ...current.history,
-        ].slice(0, 40)
-      : current.history;
+  if (changedKeys.length === 0) {
+    return hydrateProduct(current);
+  }
+
+  pushUndo(`Update "${current.name}"`);
+  const now = new Date().toISOString();
+  const history = [
+    makeHistoryEntry('updated', `Updated ${changedKeys.join(', ')}`, changes, now),
+    ...current.history,
+  ].slice(0, 40);
 
   const updated = hydrateProduct({
     ...current,
@@ -445,6 +550,7 @@ export function deleteProduct(id: number): Product {
   if (index === -1) {
     throw new ModelError('Product not found.', 404);
   }
+  pushUndo(`Delete "${products[index].name}"`);
   const [removed] = products.splice(index, 1);
   return hydrateProduct(removed);
 }
@@ -454,6 +560,11 @@ export function bulkDeleteProducts(ids: number[]): Product[] {
   if (idSet.size === 0) {
     throw new ModelError('Please select at least one valid product.', 400);
   }
+  const matchingCount = products.filter((p) => idSet.has(p.id)).length;
+  if (matchingCount === 0) {
+    throw new ModelError('No matching products found.', 404);
+  }
+  pushUndo(`Delete ${matchingCount} product${matchingCount === 1 ? '' : 's'}`);
   const removed: Product[] = [];
   products = products.filter((p) => {
     if (idSet.has(p.id)) {
@@ -475,6 +586,7 @@ export function bulkReassignCategory(ids: number[], categoryId: number): Product
     throw new ModelError('Target category not found.', 404, 'category_id');
   }
 
+  pushUndo(`Move ${idSet.size} product${idSet.size === 1 ? '' : 's'} to ${targetCategory.category_name}`);
   const now = new Date().toISOString();
   const updatedList: Product[] = [];
   for (let i = 0; i < products.length; i++) {
@@ -505,6 +617,47 @@ export function bulkReassignCategory(ids: number[], categoryId: number): Product
   return updatedList;
 }
 
+export function bulkUpdateStatus(ids: number[], statusInput: unknown): Product[] {
+  const idSet = new Set(ids.filter((id) => Number.isInteger(id) && id > 0));
+  if (idSet.size === 0) {
+    throw new ModelError('Please select at least one valid product.', 400);
+  }
+  const nextStatus = validateStatus(statusInput);
+  const matchingCount = products.filter((p) => idSet.has(p.id)).length;
+  if (matchingCount === 0) {
+    throw new ModelError('No matching products found.', 404);
+  }
+
+  pushUndo(`Set ${matchingCount} product${matchingCount === 1 ? '' : 's'} to ${nextStatus}`);
+  const now = new Date().toISOString();
+  const updatedList: Product[] = [];
+  for (let i = 0; i < products.length; i++) {
+    const p = products[i];
+    if (!idSet.has(p.id)) continue;
+    if (p.status === nextStatus) {
+      updatedList.push(hydrateProduct(p));
+      continue;
+    }
+    const updated: Product = {
+      ...p,
+      status: nextStatus,
+      updated_at: now,
+      history: [
+        makeHistoryEntry(
+          'updated',
+          `Bulk status changed to ${nextStatus}`,
+          { status: { from: p.status, to: nextStatus } },
+          now,
+        ),
+        ...p.history,
+      ].slice(0, 40),
+    };
+    products[i] = hydrateProduct(updated);
+    updatedList.push(hydrateProduct(products[i]));
+  }
+  return updatedList;
+}
+
 export function importProducts(items: ProductInput[]): {
   created: Product[];
   errors: Array<{ row: number; error: string }>;
@@ -516,13 +669,15 @@ export function importProducts(items: ProductInput[]): {
     throw new ModelError('Maximum 500 rows per import.', 400);
   }
 
+  const preSnapshot = captureSnapshot('Import products');
   const created: Product[] = [];
   const errors: Array<{ row: number; error: string }> = [];
 
   items.forEach((raw, idx) => {
     try {
-      const item = createProduct(raw, 'imported');
-      created.push(item);
+      const validated = validateProductInput(raw, nextProductId);
+      const hasCustomSku = raw.sku !== undefined && raw.sku !== null && String(raw.sku).trim() !== '';
+      created.push(insertValidatedProduct(validated, hasCustomSku, 'imported'));
     } catch (err) {
       errors.push({
         row: idx + 1,
@@ -530,6 +685,14 @@ export function importProducts(items: ProductInput[]): {
       });
     }
   });
+
+  if (created.length > 0) {
+    preSnapshot.label = `Import ${created.length} product${created.length === 1 ? '' : 's'}`;
+    undoStack.push(preSnapshot);
+    if (undoStack.length > MAX_UNDO_HISTORY) {
+      undoStack.shift();
+    }
+  }
 
   return { created, errors };
 }

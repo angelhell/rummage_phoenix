@@ -29,6 +29,14 @@ export interface RummageSortState {
   fields: NormalizedSortField[];
 }
 
+export interface CategoryBreakdownItem {
+  category_id: number;
+  category_name: string;
+  count: number;
+  total_stock: number;
+  avg_price: number;
+}
+
 export interface RummageSummary {
   count: number;
   avg_price: number;
@@ -36,6 +44,10 @@ export interface RummageSummary {
   max_price: number;
   total_stock: number;
   active_count: number;
+  low_stock_threshold: number;
+  low_stock_count: number;
+  out_of_stock_count: number;
+  category_breakdown: CategoryBreakdownItem[];
 }
 
 export interface RummageState {
@@ -254,7 +266,7 @@ export function applyPaginate<T>(
   };
 }
 
-function computeSummary<T>(items: T[]): RummageSummary {
+function computeSummary<T>(items: T[], lowStockThreshold: number): RummageSummary {
   if (items.length === 0) {
     return {
       count: 0,
@@ -263,6 +275,10 @@ function computeSummary<T>(items: T[]): RummageSummary {
       max_price: 0,
       total_stock: 0,
       active_count: 0,
+      low_stock_threshold: lowStockThreshold,
+      low_stock_count: 0,
+      out_of_stock_count: 0,
+      category_breakdown: [],
     };
   }
 
@@ -272,23 +288,55 @@ function computeSummary<T>(items: T[]): RummageSummary {
   let hasPrice = false;
   let totalStock = 0;
   let activeCount = 0;
+  let lowStockCount = 0;
+  let outOfStockCount = 0;
+
+  const catAgg = new Map<number, { category_id: number; category_name: string; count: number; total_stock: number; sum_price: number }>();
 
   for (const item of items) {
     if (!item || typeof item !== 'object') continue;
     const rec = item as Record<string, unknown>;
-    if (typeof rec.price === 'number' && Number.isFinite(rec.price)) {
+    const price = typeof rec.price === 'number' && Number.isFinite(rec.price) ? rec.price : 0;
+    const hasNumPrice = typeof rec.price === 'number' && Number.isFinite(rec.price);
+    if (hasNumPrice) {
       hasPrice = true;
-      sumPrice += rec.price;
-      if (rec.price < minPrice) minPrice = rec.price;
-      if (rec.price > maxPrice) maxPrice = rec.price;
+      sumPrice += price;
+      if (price < minPrice) minPrice = price;
+      if (price > maxPrice) maxPrice = price;
     }
-    if (typeof rec.stock === 'number' && Number.isFinite(rec.stock)) {
-      totalStock += rec.stock;
-    }
-    if (rec.status === 'active') {
-      activeCount += 1;
-    }
+
+    const stock = typeof rec.stock === 'number' && Number.isFinite(rec.stock) ? rec.stock : 0;
+    totalStock += stock;
+    if (stock === 0) outOfStockCount += 1;
+    if (stock <= lowStockThreshold) lowStockCount += 1;
+
+    if (rec.status === 'active') activeCount += 1;
+
+    const catObj = rec.category && typeof rec.category === 'object' ? (rec.category as Record<string, unknown>) : null;
+    const catId = typeof rec.category_id === 'number' ? rec.category_id : 0;
+    const catName = catObj && typeof catObj.category_name === 'string' ? catObj.category_name : 'Uncategorized';
+    const existing = catAgg.get(catId) ?? {
+      category_id: catId,
+      category_name: catName,
+      count: 0,
+      total_stock: 0,
+      sum_price: 0,
+    };
+    existing.count += 1;
+    existing.total_stock += stock;
+    existing.sum_price += price;
+    catAgg.set(catId, existing);
   }
+
+  const category_breakdown: CategoryBreakdownItem[] = Array.from(catAgg.values())
+    .map((entry) => ({
+      category_id: entry.category_id,
+      category_name: entry.category_name,
+      count: entry.count,
+      total_stock: entry.total_stock,
+      avg_price: entry.count > 0 ? Math.round((entry.sum_price / entry.count) * 100) / 100 : 0,
+    }))
+    .sort((a, b) => b.count - a.count || a.category_name.localeCompare(b.category_name));
 
   return {
     count: items.length,
@@ -297,6 +345,10 @@ function computeSummary<T>(items: T[]): RummageSummary {
     max_price: hasPrice ? Math.round(maxPrice * 100) / 100 : 0,
     total_stock: totalStock,
     active_count: activeCount,
+    low_stock_threshold: lowStockThreshold,
+    low_stock_count: lowStockCount,
+    out_of_stock_count: outOfStockCount,
+    category_breakdown,
   };
 }
 
@@ -317,15 +369,21 @@ function buildNormalizedSearch(searchParams: SearchParams): SearchParams {
 export function rummageEcto<T>(
   items: T[],
   rummageParams: FormattedRummageParams,
-  options: { defaultPerPage?: number } = {},
+  options: { defaultPerPage?: number; lowStockThreshold?: number } = {},
 ): RummageResult<T> {
   const activeRules = (rummageParams.rules || []).filter(
     (rule) => rule.search_term !== undefined && String(rule.search_term).trim() !== '',
   );
   const logic = rummageParams.logic === 'or' ? 'or' : 'and';
+  const lowStockThreshold =
+    typeof options.lowStockThreshold === 'number' &&
+    Number.isFinite(options.lowStockThreshold) &&
+    options.lowStockThreshold >= 0
+      ? Math.min(Math.floor(options.lowStockThreshold), 1000)
+      : 5;
 
   const searched = applySearch(items, rummageParams.search, activeRules, logic);
-  const summary = computeSummary(searched);
+  const summary = computeSummary(searched, lowStockThreshold);
   const { sorted, state: sortState } = applySort(searched, rummageParams.sort);
   const { paged, state: paginateState } = applyPaginate(
     sorted,

@@ -8,15 +8,20 @@ import {
   ModelError,
   bulkDeleteProducts,
   bulkReassignCategory,
+  bulkUpdateStatus,
   createCategory,
   createProduct,
   deleteCategory,
   deleteProduct,
+  duplicateProduct,
   getAllCategoriesWithCounts,
   getAllProducts,
+  getLastUndoLabel,
   getProductById,
+  getUndoCount,
   importProducts,
-  resetStore,
+  resetStoreWithUndo,
+  undoLastAction,
   updateCategory,
   updateProduct,
   type ProductInput,
@@ -37,8 +42,6 @@ export const app = express();
 const PORT = Number(process.env.PORT || 3000);
 const HOST = '0.0.0.0';
 
-// Express 5 defaults query parser to 'simple'; 'extended' parses nested bracket params
-// like rummage[search][name][search_term], rummage[rules][0][field], and rummage[sort][fields][0][name]
 app.set('query parser', 'extended');
 app.set('view engine', 'ejs');
 app.set('views', path.join(process.cwd(), 'views'));
@@ -75,6 +78,20 @@ function parseIdArray(raw: unknown): number[] {
   return ids;
 }
 
+function parseLowStockThreshold(raw: unknown): number {
+  if (raw === undefined || raw === null || raw === '') return 5;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0) return 5;
+  return Math.min(Math.floor(parsed), 1000);
+}
+
+function undoMeta() {
+  return {
+    undo_available: getUndoCount(),
+    undo_label: getLastUndoLabel(),
+  };
+}
+
 function handleApiError(err: unknown, res: Response): void {
   if (err instanceof ModelError) {
     res.status(err.status).json({
@@ -89,7 +106,8 @@ function handleApiError(err: unknown, res: Response): void {
 
 function renderProductsIndex(req: RummageRequest, res: Response): void {
   const rummageParams = req.rummageParams!;
-  const { results, rummage } = rummageEcto(getAllProducts(), rummageParams);
+  const lowStockThreshold = parseLowStockThreshold(req.query.low_stock_threshold);
+  const { results, rummage } = rummageEcto(getAllProducts(), rummageParams, { lowStockThreshold });
   const categories = getAllCategoriesWithCounts();
   const queryString = buildRummageQueryString({ rummage: rummage.params });
   const elixirSnippet = generateElixirSnippet(rummage, 'modern');
@@ -107,6 +125,7 @@ function renderProductsIndex(req: RummageRequest, res: Response): void {
       rummage,
       queryString,
       elixirSnippet,
+      ...undoMeta(),
     }),
     helpers: {
       buildIndexUrl,
@@ -125,7 +144,8 @@ app.get('/products', rummagePlug(), renderProductsIndex);
 app.get('/api/products', rummagePlug(), (req: RummageRequest, res: Response) => {
   const rummageParams = req.rummageParams!;
   const themeAdapter = typeof req.query.adapter === 'string' ? req.query.adapter : 'modern';
-  const { results, rummage } = rummageEcto(getAllProducts(), rummageParams);
+  const lowStockThreshold = parseLowStockThreshold(req.query.low_stock_threshold);
+  const { results, rummage } = rummageEcto(getAllProducts(), rummageParams, { lowStockThreshold });
   const queryString = buildRummageQueryString({ rummage: rummage.params });
   const elixirSnippet = generateElixirSnippet(rummage, themeAdapter);
 
@@ -137,6 +157,7 @@ app.get('/api/products', rummagePlug(), (req: RummageRequest, res: Response) => 
     apiUrl: queryString ? `/api/products?${queryString}` : '/api/products',
     pageUrl: queryString ? `/products?${queryString}` : '/products',
     elixirSnippet,
+    ...undoMeta(),
   });
 });
 
@@ -201,6 +222,7 @@ app.post('/api/products/import', (req: Request, res: Response) => {
       error_count: result.errors.length,
       created: result.created,
       errors: result.errors,
+      ...undoMeta(),
     });
   } catch (err) {
     handleApiError(err, res);
@@ -212,7 +234,7 @@ app.post('/api/products/bulk-delete', (req: Request, res: Response) => {
   try {
     const ids = parseIdArray(req.body?.ids);
     const removed = bulkDeleteProducts(ids);
-    res.json({ deleted_count: removed.length, data: removed });
+    res.json({ deleted_count: removed.length, data: removed, ...undoMeta() });
   } catch (err) {
     handleApiError(err, res);
   }
@@ -226,7 +248,27 @@ app.post('/api/products/bulk-reassign', (req: Request, res: Response) => {
       throw new ModelError('Please select a valid target category.', 400, 'category_id');
     }
     const updated = bulkReassignCategory(ids, categoryId);
-    res.json({ updated_count: updated.length, data: updated });
+    res.json({ updated_count: updated.length, data: updated, ...undoMeta() });
+  } catch (err) {
+    handleApiError(err, res);
+  }
+});
+
+app.post('/api/products/bulk-status', (req: Request, res: Response) => {
+  try {
+    const ids = parseIdArray(req.body?.ids);
+    const updated = bulkUpdateStatus(ids, req.body?.status);
+    res.json({ updated_count: updated.length, data: updated, ...undoMeta() });
+  } catch (err) {
+    handleApiError(err, res);
+  }
+});
+
+app.post('/api/products/:id/duplicate', (req: Request, res: Response) => {
+  try {
+    const id = parseNumericId(String(req.params.id));
+    const created = duplicateProduct(id);
+    res.status(201).json({ data: created, ...undoMeta() });
   } catch (err) {
     handleApiError(err, res);
   }
@@ -256,7 +298,7 @@ app.post('/api/products', (req: Request, res: Response) => {
       status: req.body?.status,
       category_id: req.body?.category_id,
     });
-    res.status(201).json({ data: created });
+    res.status(201).json({ data: created, ...undoMeta() });
   } catch (err) {
     handleApiError(err, res);
   }
@@ -273,7 +315,7 @@ function handleUpdateProduct(req: Request, res: Response): void {
       status: req.body?.status,
       category_id: req.body?.category_id,
     });
-    res.json({ data: updated });
+    res.json({ data: updated, ...undoMeta() });
   } catch (err) {
     handleApiError(err, res);
   }
@@ -286,7 +328,7 @@ app.delete('/api/products/:id', (req: Request, res: Response) => {
   try {
     const id = parseNumericId(String(req.params.id));
     const removed = deleteProduct(id);
-    res.json({ data: removed });
+    res.json({ data: removed, ...undoMeta() });
   } catch (err) {
     handleApiError(err, res);
   }
@@ -294,13 +336,13 @@ app.delete('/api/products/:id', (req: Request, res: Response) => {
 
 // Categories CRUD API
 app.get('/api/categories', (_req: Request, res: Response) => {
-  res.json({ data: getAllCategoriesWithCounts() });
+  res.json({ data: getAllCategoriesWithCounts(), ...undoMeta() });
 });
 
 app.post('/api/categories', (req: Request, res: Response) => {
   try {
     const created = createCategory({ category_name: req.body?.category_name });
-    res.status(201).json({ data: { ...created, product_count: 0 } });
+    res.status(201).json({ data: { ...created, product_count: 0 }, ...undoMeta() });
   } catch (err) {
     handleApiError(err, res);
   }
@@ -314,7 +356,7 @@ app.put('/api/categories/:id', (req: Request, res: Response) => {
       ...updated,
       product_count: 0,
     };
-    res.json({ data: withCount });
+    res.json({ data: withCount, ...undoMeta() });
   } catch (err) {
     handleApiError(err, res);
   }
@@ -324,18 +366,34 @@ app.delete('/api/categories/:id', (req: Request, res: Response) => {
   try {
     const id = parseNumericId(String(req.params.id));
     const removed = deleteCategory(id);
-    res.json({ data: removed });
+    res.json({ data: removed, ...undoMeta() });
   } catch (err) {
     handleApiError(err, res);
   }
 });
 
+// Undo & Demo Reset
+app.post('/api/undo', (_req: Request, res: Response) => {
+  const result = undoLastAction();
+  if (!result.undone) {
+    res.status(400).json({ error: 'Nothing to undo.' });
+    return;
+  }
+  res.json({
+    undone: true,
+    label: result.label,
+    undo_available: result.remaining,
+    undo_label: getLastUndoLabel(),
+  });
+});
+
 app.post('/api/reset', (_req: Request, res: Response) => {
-  resetStore();
+  resetStoreWithUndo();
   res.json({
     ok: true,
     categories: getAllCategoriesWithCounts(),
     total_products: getAllProducts().length,
+    ...undoMeta(),
   });
 });
 
@@ -349,12 +407,10 @@ app.get('/health', (_req: Request, res: Response) => {
   res.json({ status: 'ok' });
 });
 
-// JSON 404 for unknown API routes
 app.use('/api', (_req: Request, res: Response) => {
   res.status(404).json({ error: 'API endpoint not found.' });
 });
 
-// Malformed JSON body / generic error handler
 app.use((err: Error & { status?: number }, req: Request, res: Response, _next: NextFunction) => {
   if (req.path.startsWith('/api')) {
     const status = typeof err.status === 'number' && err.status >= 400 && err.status < 500 ? err.status : 500;

@@ -54,6 +54,9 @@
       </div>
 
       <div class="toolbar">
+        <button type="button" class="btn btn-secondary btn-sm" id="undoBtn" disabled title="Undo last catalog change (U)">
+          Undo
+        </button>
         <select id="themeAdapterSelect" class="adapter-select" aria-label="Theme adapter preview" title="Switch table theme adapter">
           <option value="modern">Modern adapter</option>
           <option value="bootstrap">Bootstrap adapter</option>
@@ -111,6 +114,29 @@
         <span class="summary-label">Active listings</span>
         <span class="summary-value" id="summaryActive"><%= rummage.summary.active_count %></span>
       </div>
+      <div class="summary-item">
+        <div class="summary-label-row">
+          <span class="summary-label">Low stock</span>
+          <label class="summary-threshold-wrap" for="lowStockThresholdInput" title="Low stock alert threshold">
+            <span>&le;</span>
+            <input type="number" id="lowStockThresholdInput" class="summary-threshold-input" min="0" max="1000" step="1" value="<%= rummage.summary.low_stock_threshold %>" aria-label="Low stock threshold">
+          </label>
+        </div>
+        <button type="button" class="summary-value summary-link-btn" id="summaryLowStockBtn" title="Filter products at or below low-stock threshold">
+          <span id="summaryLowStock"><%= rummage.summary.low_stock_count %></span>
+          <span class="summary-subnote" id="summaryOutOfStock"><%= rummage.summary.out_of_stock_count > 0 ? rummage.summary.out_of_stock_count + ' out' : '' %></span>
+        </button>
+      </div>
+    </section>
+
+    <!-- Category Distribution Chart -->
+    <section class="panel category-chart-panel" id="categoryChartPanel" aria-label="Category distribution">
+      <div class="category-chart-head">
+        <h2 class="category-chart-title">Category Distribution</h2>
+        <button type="button" class="chip-clear-all hidden" id="clearCategoryChartBtn">Show all categories</button>
+      </div>
+      <div class="cat-bar" id="categoryChartBar" role="group" aria-label="Category distribution bar"></div>
+      <div class="cat-legend" id="categoryChartLegend"></div>
     </section>
 
     <div id="errorBanner" class="banner-error hidden" role="alert">
@@ -123,7 +149,10 @@
       <div class="saved-views-list" id="savedViewsList">
         <span class="chips-label">Saved views:</span>
       </div>
-      <button type="button" class="btn btn-secondary btn-sm" id="saveViewBtn">Save current view</button>
+      <div class="saved-views-actions">
+        <button type="button" class="btn btn-secondary btn-sm" id="shareViewBtn">Share link</button>
+        <button type="button" class="btn btn-secondary btn-sm" id="saveViewBtn">Save current view</button>
+      </div>
     </div>
 
     <!-- Collapsible Rummage Query & API Inspector -->
@@ -161,9 +190,34 @@
               <button type="button" role="tab" aria-selected="true" class="is-active" data-inspector-tab="params">Params JSON</button>
               <button type="button" role="tab" aria-selected="false" data-inspector-tab="response">API Response</button>
               <button type="button" role="tab" aria-selected="false" data-inspector-tab="elixir">Elixir / Phoenix</button>
+              <button type="button" role="tab" aria-selected="false" data-inspector-tab="runner">API Runner</button>
             </div>
             <button type="button" class="btn btn-secondary btn-sm" id="copyJsonBtn">Copy Snippet</button>
           </div>
+
+          <div id="runnerControls" class="runner-box hidden">
+            <div class="runner-controls">
+              <select id="runnerMethodSelect" class="select mono" aria-label="HTTP Method">
+                <option value="GET">GET</option>
+                <option value="POST">POST</option>
+                <option value="PATCH">PATCH</option>
+                <option value="PUT">PUT</option>
+                <option value="DELETE">DELETE</option>
+              </select>
+              <input type="text" id="runnerPathInput" class="input mono" value="/api/products" placeholder="/api/products?..." aria-label="API endpoint path">
+              <button type="button" class="btn btn-secondary btn-sm" id="runnerFillCurrentBtn">Use current query</button>
+              <button type="button" class="btn btn-primary btn-sm" id="runnerSendBtn">Send</button>
+            </div>
+            <div id="runnerBodyWrap" class="field hidden">
+              <label class="field-label" for="runnerBodyInput">JSON Body</label>
+              <textarea id="runnerBodyInput" class="textarea" rows="3" placeholder='{"name": "Demo Item", "price": 24.99, "stock": 10, "status": "active", "category_id": 1}'></textarea>
+            </div>
+            <div class="runner-status-row" id="runnerStatusRow">
+              <span id="runnerStatusText" class="mono">Ready to execute /api/... request</span>
+              <span id="runnerLatencyText" class="mono"></span>
+            </div>
+          </div>
+
           <pre class="code-box code-json" id="inspectorJson"></pre>
         </div>
       </div>
@@ -262,6 +316,12 @@
       <div class="bulk-actions">
         <select id="bulkCategorySelect" class="select bulk-select" aria-label="Reassign selected products to category"></select>
         <button type="button" class="btn btn-secondary btn-sm" id="bulkReassignBtn">Move category</button>
+        <select id="bulkStatusSelect" class="select bulk-select" aria-label="Set status for selected products">
+          <option value="active">Active</option>
+          <option value="draft">Draft</option>
+          <option value="archived">Archived</option>
+        </select>
+        <button type="button" class="btn btn-secondary btn-sm" id="bulkStatusBtn">Set status</button>
         <button type="button" class="btn btn-danger btn-sm" id="bulkDeleteBtn">Delete selected</button>
         <button type="button" class="btn btn-ghost btn-sm" id="bulkClearBtn">Clear</button>
       </div>
@@ -273,12 +333,24 @@
         <span class="table-hint" id="tableSummary">
           Showing <strong class="tabular-nums"><%= products.length %></strong> of <strong class="tabular-nums"><%= rummage.paginate.total_count %></strong> products
         </span>
-        <span class="table-hint">Double-click a Name or Price to quick-edit inline &middot; <span class="mono">Shift</span> + click headers to multi-sort.</span>
+        <div class="table-toolbar-right">
+          <span class="table-hint">Double-click Name, Price, or Stock to quick-edit &middot; <span class="mono">Shift</span> + click headers to multi-sort.</span>
+          <div class="popover-wrap">
+            <button type="button" class="btn btn-secondary btn-sm" id="columnsBtn" aria-expanded="false" aria-controls="columnsPopover">Columns</button>
+            <div id="columnsPopover" class="column-popover hidden" role="dialog" aria-label="Customize table columns">
+              <div class="column-popover-head">
+                <span class="inspector-title">Columns &amp; Order</span>
+                <button type="button" class="btn btn-ghost btn-sm" id="resetColumnsBtn">Reset</button>
+              </div>
+              <div class="column-popover-list" id="columnsPopoverList"></div>
+            </div>
+          </div>
+        </div>
       </div>
 
       <div class="table-wrap">
         <table class="data-table">
-          <thead>
+          <thead id="productsThead">
             <tr>
               <th class="col-check">
                 <input type="checkbox" class="row-check" id="selectAllCheckbox" aria-label="Select all visible products">
@@ -526,11 +598,12 @@
       <div class="shortcuts-list">
         <div class="shortcut-row"><span>Focus product search</span><kbd>/</kbd></div>
         <div class="shortcut-row"><span>Add new product</span><kbd>n</kbd></div>
+        <div class="shortcut-row"><span>Undo last catalog change</span><kbd>u</kbd></div>
         <div class="shortcut-row"><span>Toggle advanced filter rules</span><kbd>f</kbd></div>
         <div class="shortcut-row"><span>Toggle Query Inspector</span><kbd>i</kbd></div>
         <div class="shortcut-row"><span>Toggle light / dark theme</span><kbd>d</kbd></div>
         <div class="shortcut-row"><span>Open shortcuts help</span><kbd>?</kbd></div>
-        <div class="shortcut-row"><span>Close drawer / cancel inline edit</span><kbd>Esc</kbd></div>
+        <div class="shortcut-row"><span>Close drawer / popover / cancel edit</span><kbd>Esc</kbd></div>
       </div>
     </div>
     <div class="modal-footer">
